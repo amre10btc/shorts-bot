@@ -1,0 +1,7 @@
+settings.env
+VERSION
+jobs/
+output/
+*.session
+*.session-journal
+__pycache__/

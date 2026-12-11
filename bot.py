@@ -1,0 +1,299 @@
+"""
+bot.py — Telegram-бот: присылаешь видео с телефона, получаешь обратно несколько коротких вариантов.
+Правки: ответь (reply) на любой ролик текстом или голосом — бот пересоберёт его.
+Новые варианты: ответь на своё исходное видео — бот сделает ещё варианты без повторной расшифровки.
+
+Работает через Telethon (протокол MTProto), поэтому принимает видео до 2 ГБ.
+"""
+import asyncio
+import json
+import os
+import re
+import shutil
+import time
+import traceback
+from pathlib import Path
+
+from telethon import TelegramClient, events
+
+import clipper
+import updater
+
+BASE = Path(__file__).resolve().parent
+clipper.load_settings(BASE / "settings.env")
+
+API_ID = clipper.env("TELEGRAM_API_ID")
+API_HASH = clipper.env("TELEGRAM_API_HASH")
+BOT_TOKEN = clipper.env("TELEGRAM_BOT_TOKEN")
+ALLOWED = {int(x) for x in re.split(r"[,\s;]+", clipper.env("ALLOWED_USER_IDS")) if x.strip().isdigit()}
+KEEP_DAYS = float(clipper.env("KEEP_DAYS", "3") or 3)
+JOBS = BASE / "jobs"
+MAP_FILE = JOBS / "messages.json"
+
+missing = [n for n, v in (("TELEGRAM_API_ID", API_ID), ("TELEGRAM_API_HASH", API_HASH),
+                          ("TELEGRAM_BOT_TOKEN", BOT_TOKEN), ("GROQ_API_KEY", clipper.env("GROQ_API_KEY")))
+           if not v]
+if missing:
+    raise SystemExit("Заполни в settings.env: " + ", ".join(missing))
+
+HELP = """Привет! Пришли мне видео (лучше файлом, без сжатия) — сделаю из него несколько коротких роликов:
+• разные хуки в начале
+• субтитры с подсветкой слов
+• без пауз, звук выровнен, формат 9:16
+
+В подписи к видео можно написать нишу и призыв:
+«ниша: микрозелень, CTA: напиши ЗЕЛЕНЬ в директ»
+
+✏️ ПРАВКИ: ответь (свайп влево → Ответить) на любой ролик текстом или голосовым, например:
+• «поменяй хук на: Зелень зимой? Легко»
+• «убери первую фразу и сделай короче, до 20 секунд»
+• «в конец добавь фразу про скидку»
+• «субтитры по 2 слова, не заглавными»
+• «в субтитрах исправь Астона на Астана»
+Каждая правка — новый ролик, старый остаётся.
+
+🔁 ЕЩЁ ВАРИАНТЫ: ответь на своё исходное видео, например «сделай ещё 3 варианта, посмешнее».
+
+Видео и правки хранятся {days} дн.
+Команды: /id — твой Telegram id, /version — версия, /update — обновить бота."""
+
+client = TelegramClient(str(BASE / "bot_session"), int(API_ID), API_HASH)
+lock = asyncio.Lock()
+
+
+# ------------------------------------------------ связь «сообщение -> ролик»
+def map_load():
+    try:
+        return json.loads(MAP_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def map_set(chat_id, msg_id, job, index):
+    m = map_load()
+    m[f"{chat_id}:{msg_id}"] = [str(job), index]
+    JOBS.mkdir(exist_ok=True)
+    MAP_FILE.write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
+
+
+def map_get(chat_id, msg_id):
+    ref = map_load().get(f"{chat_id}:{msg_id}")
+    if ref and Path(ref[0], "state.json").exists():
+        return Path(ref[0]), ref[1]
+    return None
+
+
+def cleanup():
+    """Удаляет задания старше KEEP_DAYS дней."""
+    if not JOBS.exists():
+        return
+    limit = time.time() - KEEP_DAYS * 86400
+    for d in JOBS.iterdir():
+        if d.is_dir():
+            marker = d / "state.json"
+            mtime = (marker if marker.exists() else d).stat().st_mtime
+            if mtime < limit:
+                shutil.rmtree(d, ignore_errors=True)
+    m = {k: v for k, v in map_load().items() if Path(v[0]).exists()}
+    MAP_FILE.write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
+
+
+# ------------------------------------------------ вспомогательное
+def allowed(uid):
+    return not ALLOWED or uid in ALLOWED
+
+
+def is_video(msg):
+    if msg.video:
+        return True
+    d = msg.document
+    return bool(d and (d.mime_type or "").startswith("video/"))
+
+
+class Status:
+    """Одно сообщение-статус, которое бот редактирует по ходу работы."""
+
+    def __init__(self, msg):
+        self.msg, self.t, self.text = msg, 0.0, ""
+        self.loop = asyncio.get_running_loop()
+
+    async def set(self, text, force=False):
+        now = time.time()
+        if text == self.text or (not force and now - self.t < 3):
+            return
+        self.t, self.text = now, text
+        try:
+            await self.msg.edit(text)
+        except Exception:
+            pass
+
+    def from_thread(self, text):  # вызывается из потока монтажа
+        print(text, flush=True)
+        asyncio.run_coroutine_threadsafe(self.set(text, force=True), self.loop)
+
+
+async def send_clip(e, job, rec, extra=""):
+    cap = f"Ролик {rec['num']}: {rec['name']} ({rec['duration']} сек)\n"
+    if extra:
+        cap += extra + "\n"
+    cap += f"Хук: {rec['hook_text'] or '—'}\n\n{rec['caption']}"
+    msg = await client.send_file(e.chat_id, rec["path"], caption=cap[:1000],
+                                 supports_streaming=True, reply_to=e.id)
+    map_set(e.chat_id, msg.id, job, rec["num"] - 1)
+
+
+# ------------------------------------------------ команды
+@client.on(events.NewMessage(incoming=True, pattern=r"^/(start|help)"))
+async def on_start(e):
+    await e.reply(HELP.format(days=int(KEEP_DAYS)) + f"\n\nТвой id: {e.sender_id}")
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/id"))
+async def on_id(e):
+    await e.reply(f"Твой id: {e.sender_id}")
+
+
+RESTART_NOTE = JOBS / "restart_note.json"
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/version"))
+async def on_version(e):
+    v = updater.local_version()
+    await e.reply(f"Версия: {v[:7] if v else 'первая установка (ещё не обновлялся)'}")
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/update"))
+async def on_update(e):
+    if not allowed(e.sender_id):
+        return
+    if lock.locked():
+        await e.reply("Сейчас идёт монтаж. Попробуй обновить, когда он закончится.")
+        return
+    async with lock:
+        msg = await e.reply("Проверяю обновления...")
+        try:
+            ok, text = await asyncio.to_thread(updater.update, "force" in (e.raw_text or ""))
+        except Exception as ex:
+            await msg.edit(f"❌ Не получилось обновиться:\n{ex}")
+            return
+        await msg.edit(text + ("\n\nПерезапускаюсь..." if ok else ""))
+        if ok:
+            JOBS.mkdir(exist_ok=True)
+            RESTART_NOTE.write_text(json.dumps({"chat": e.chat_id}), encoding="utf-8")
+            await client.disconnect()
+            os._exit(3)  # start_bot.bat увидит код 3 и запустит бота заново
+
+
+async def send_restart_note():
+    if RESTART_NOTE.exists():
+        try:
+            chat = json.loads(RESTART_NOTE.read_text(encoding="utf-8"))["chat"]
+            v = updater.local_version()
+            await client.send_message(chat, f"✅ Бот перезапущен, версия {v[:7]}.")
+        except Exception:
+            pass
+        RESTART_NOTE.unlink(missing_ok=True)
+
+
+# ------------------------------------------------ новое видео
+@client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private and is_video(e.message)))
+async def on_video(e):
+    if not allowed(e.sender_id):
+        await e.reply(f"Нет доступа. Твой id: {e.sender_id}")
+        return
+    context = (e.message.message or "").strip()
+    st = Status(await e.reply("Видео получено. " + ("Жду, пока закончится предыдущее..." if lock.locked() else "Скачиваю...")))
+
+    async with lock:
+        job = JOBS / f"{time.strftime('%Y%m%d_%H%M%S')}_{e.id}"
+        job.mkdir(parents=True, exist_ok=True)
+
+        async def dl_progress(cur, total):
+            await st.set(f"Скачиваю видео: {cur * 100 // max(total, 1)}%")
+
+        try:
+            src = await e.message.download_media(file=str(job), progress_callback=dl_progress)
+            results = await asyncio.to_thread(clipper.process, src, job, clipper.Cfg(), context, st.from_thread)
+            map_set(e.chat_id, e.id, job, -1)  # исходное видео — для «ещё вариантов»
+            await st.set(f"Готово: {len(results)} роликов. Отправляю...", force=True)
+            for rec in results:
+                await send_clip(e, job, rec)
+            await st.set(f"✅ Готово: {len(results)} роликов.\n"
+                         "Чтобы поправить ролик — ответь на него текстом или голосом.", force=True)
+        except Exception as ex:
+            traceback.print_exc()
+            await e.reply("❌ Ошибка:\n" + str(ex)[-900:])
+            if not (job / "state.json").exists():
+                shutil.rmtree(job, ignore_errors=True)
+        finally:
+            cleanup()
+
+
+# ------------------------------------------------ правки (ответ на ролик)
+@client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private and e.is_reply and not is_video(e.message)
+                             and not (e.raw_text or "").startswith("/")))
+async def on_reply(e):
+    if not allowed(e.sender_id):
+        return
+    ref = map_get(e.chat_id, e.reply_to_msg_id)
+    if not ref:
+        await e.reply("Не нашёл этот ролик. Ответь именно на ролик от бота "
+                      f"(или на своё исходное видео). Ролики хранятся {int(KEEP_DAYS)} дн.")
+        return
+    job, index = ref
+    m = e.message
+    if not (m.raw_text or m.voice or m.audio):
+        await e.reply("Напиши или надиктуй голосом, что поправить.")
+        return
+    st = Status(await e.reply("Принял. " + ("Жду очереди..." if lock.locked() else "Работаю...")))
+
+    async with lock:
+        try:
+            instruction = (m.raw_text or "").strip()
+            if m.voice or m.audio:
+                await st.set("Слушаю голосовое...", force=True)
+                vpath = await m.download_media(file=str(job / f"voice_{e.id}.ogg"))
+                instruction = await asyncio.to_thread(clipper.transcribe_text, vpath, clipper.Cfg())
+                if not instruction:
+                    await st.set("Не расслышал. Повтори текстом, пожалуйста.", force=True)
+                    return
+                await e.reply(f"Понял так: «{instruction}»")
+
+            if index < 0:  # ответ на исходное видео — новые варианты
+                results = await asyncio.to_thread(clipper.regenerate, job, instruction,
+                                                  clipper.Cfg(), st.from_thread)
+                for rec in results:
+                    await send_clip(e, job, rec)
+                await st.set(f"✅ Ещё {len(results)} вариантов готово.", force=True)
+            else:
+                rec = await asyncio.to_thread(clipper.edit_variant, job, index, instruction,
+                                              clipper.Cfg(), st.from_thread)
+                extra = f"Правка ролика {rec['parent']}"
+                if rec.get("comment"):
+                    extra += f": {rec['comment']}"
+                await send_clip(e, job, rec, extra)
+                await st.set("✅ Правка готова. Можно править дальше — ответь на новый ролик.", force=True)
+        except Exception as ex:
+            traceback.print_exc()
+            await e.reply("❌ Ошибка:\n" + str(ex)[-900:])
+
+
+# ------------------------------------------------ просто текст без ответа
+@client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private and not e.is_reply and not is_video(e.message)
+                             and not (e.raw_text or "").startswith("/")))
+async def on_text(e):
+    if allowed(e.sender_id):
+        await e.reply("Пришли видео — сделаю варианты.\n"
+                      "Чтобы поправить ролик — ответь (reply) на него текстом или голосом.")
+
+
+if __name__ == "__main__":
+    clipper.check_ffmpeg()
+    cleanup()
+    client.start(bot_token=BOT_TOKEN)
+    me = client.loop.run_until_complete(client.get_me())
+    client.loop.run_until_complete(send_restart_note())
+    print(f"Бот @{me.username} запущен. Не закрывай это окно. Остановить: Ctrl+C")
+    if not ALLOWED:
+        print("ВНИМАНИЕ: ALLOWED_USER_IDS пустой — ботом может пользоваться кто угодно.")
+    client.run_until_disconnected()
