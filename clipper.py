@@ -69,6 +69,11 @@ class Cfg:
         self.cleanup = env("TRANSCRIPT_CLEANUP", "1") == "1"
         self.kazakh_fix = env("KAZAKH_FIX", "1") == "1"
         self.speed = max(1.0, min(1.3, float(env("SPEED", "1.1") or 1.1)))
+        self.hook_style = env("HOOK_STYLE", "box").lower()        # box / captions / none
+        self.callout_style = env("CALLOUT_STYLE", "big").lower()  # big / captions
+        self.emojis = env("EMOJIS", "1") == "1"
+        self.sfx = env("SFX", "1") == "1"
+        self.max_gap = MAX_GAP
         self.upper = None            # None = как в стиле
         self.words_per_caption = None
         self.hook_seconds = float(env("HOOK_SECONDS", "3") or 3)
@@ -215,6 +220,47 @@ def judge_segment(sg):
 
 # ---------------------------------------------------------------- словарь и мат
 DICT_FILE = BASE / "dictionary.txt"
+
+
+PREFS_FILE = BASE / "prefs.json"
+
+
+def load_prefs():
+    """Запомненные предпочтения автора: стиль по умолчанию и пожелания словами."""
+    try:
+        d = json.loads(PREFS_FILE.read_text(encoding="utf-8"))
+        return {"style": dict(d.get("style") or {}), "notes": list(d.get("notes") or [])}
+    except Exception:
+        return {"style": {}, "notes": []}
+
+
+def save_prefs(p):
+    PREFS_FILE.write_text(json.dumps(p, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def prefs_text():
+    p = load_prefs()
+    out = ""
+    if p["notes"]:
+        out += "Постоянные пожелания автора (всегда соблюдай):\n" + "\n".join(f"- {n}" for n in p["notes"]) + "\n"
+    if p["style"]:
+        out += f"Стиль автора по умолчанию: {json.dumps(p['style'], ensure_ascii=False)}\n"
+    return out
+
+
+def remember(style=None, notes_add=None, notes_remove=None):
+    p = load_prefs()
+    for k, v in (style or {}).items():
+        if k != "fix_words":
+            p["style"][k] = v
+    for n in notes_add or []:
+        n = str(n).strip()
+        if n and n not in p["notes"]:
+            p["notes"].append(n[:200])
+    for n in notes_remove or []:
+        p["notes"] = [x for x in p["notes"] if str(n).lower() not in x.lower()]
+    save_prefs(p)
+    return p
 
 
 PROFILES_FILE = BASE / "profiles.txt"
@@ -453,6 +499,9 @@ SYSTEM_PROMPT = """Ты — сильный монтажёр коротких в�
 - "short": короткая версия 15–25 секунд, только самое сильное, быстрый темп.
 - "pain": текст на экране про проблему зрителя, затем решение.
 Используй разные типы, по одному на ролик (если роликов больше пяти — повторяй типы с другими фразами).
+Рабочие формулы текстовых хуков (адаптируй под видео, не копируй дословно):
+«Не делай X, пока не посмотришь», «Ошибка, которую делают 90%…», «Как я …за N дней», «Вот почему …»,
+«Это никто не говорит про …», «X или Y? Ответ удивит», «Сколько стоит … на самом деле», «Я проверил … — результат».
 
 Правила:
 1. Используй только id фраз из расшифровки.
@@ -469,10 +518,12 @@ SYSTEM_PROMPT = """Ты — сильный монтажёр коротких в�
 11. callouts — 0–3 «инфографики»: крупная надпись поверх видео, когда звучит цифра, факт или главная выгода.
     {{"phrase_id": 5, "text": "200 СЕМЕЙ"}} — до 3 слов, только для фраз из этого ролика. Не ставь на первую фразу.
 12. cta_text — короткий призыв на экране в конце (до 6 слов), например «Пиши ЗЕЛЕНЬ в директ». Пусто, если призыва нет.
+13. emojis — 0–3 эмодзи, которые всплывают над субтитрами в важный момент: {{"phrase_id": 5, "emoji": "🔥"}}.
+    Только из списка: {emoji_list}. Не на каждой фразе — только где усиливает смысл.
 Фразы с пометкой [неразборчиво] лучше не использовать.
 
 Ответ — только JSON без пояснений:
-{{"variants":[{{"name":"...","hook_type":"quote","hook_text":"...","hook_segments":[12],"body_segments":[0,1,2,5],"post_caption":"...","keywords":["..."],"score":8,"why":"...","callouts":[{{"phrase_id":5,"text":"..."}}],"cta_text":"..."}}]}}"""
+{{"variants":[{{"name":"...","hook_type":"quote","hook_text":"...","hook_segments":[12],"body_segments":[0,1,2,5],"post_caption":"...","keywords":["..."],"score":8,"why":"...","callouts":[{{"phrase_id":5,"text":"..."}}],"cta_text":"...","emojis":[{{"phrase_id":7,"emoji":"🔥"}}]}}]}}"""
 
 
 def parse_json(text):
@@ -486,21 +537,24 @@ def parse_json(text):
 def make_plan(phrases, duration, cfg, context):
     lines = "\n".join(f"[{p['id']}] {p['start']:.1f}–{p['end']:.1f}с: {p['text']}" for p in phrases)
     user = (f"Контекст от автора (ниша, CTA, пожелания): {context or 'нет'}\n"
-            f"{profiles_text()}"
+            f"{profiles_text()}{prefs_text()}"
             f"Длительность исходника: {duration:.0f} сек\n"
             f"Нужно роликов: {cfg.variants}\n\nРасшифровка:\n{lines}")
-    messages = [{"role": "system", "content": SYSTEM_PROMPT.format(n=cfg.variants)},
+    messages = [{"role": "system", "content": SYSTEM_PROMPT.format(n=cfg.variants, emoji_list=" ".join(EMOJI_LIST))},
                 {"role": "user", "content": user}]
     return llm_json(messages, cfg)
 
 
-def llm_json(messages, cfg):
+def llm_json(messages, cfg, effort=None):
     errors = []
     for model in [m for m in (cfg.llm_model, cfg.llm_fallback) if m]:
-        for json_mode in (True, False):
+        for json_mode, use_effort in ((True, True), (False, True), (False, False)):
             body = {"model": model, "messages": messages, "temperature": 0.6}
             if json_mode:
                 body["response_format"] = {"type": "json_object"}
+            if effort and use_effort and "gpt-oss" in model:
+                body["reasoning_effort"] = effort
+                body["include_reasoning"] = False
             try:
                 res = groq_call("/chat/completions", cfg, lambda: {"json": body})
                 return parse_json(res["choices"][0]["message"]["content"])
@@ -542,6 +596,33 @@ def clean_callouts(xs, ids):
     return out[:3]
 
 
+EMOJI_DIR = BASE / "emoji"
+
+
+def emoji_file(e):
+    code = "-".join(f"{ord(c):x}" for c in str(e) if ord(c) != 0xFE0F)
+    f = EMOJI_DIR / f"{code}.png"
+    return f if f.exists() else None
+
+
+EMOJI_LIST = [chr(int(p.stem.split("-")[0], 16)) + ("\ufe0f" if p.stem in ("2764", "1f6e0", "26a0") else "")
+              for p in sorted(EMOJI_DIR.glob("*.png"))] if EMOJI_DIR.exists() else []
+
+
+def clean_emojis(xs, ids):
+    out = []
+    for c in xs or []:
+        if not isinstance(c, dict):
+            continue
+        try:
+            pid = int(c.get("phrase_id"))
+        except (TypeError, ValueError):
+            continue
+        if pid in ids and emoji_file(c.get("emoji")):
+            out.append({"phrase_id": pid, "emoji": str(c["emoji"])})
+    return out[:4]
+
+
 def clean_score(x):
     try:
         return max(1, min(10, int(round(float(x)))))
@@ -569,6 +650,7 @@ def clean_plan(plan, phrases, cfg):
             "why": str(v.get("why") or "").strip()[:150],
             "callouts": clean_callouts(v.get("callouts"), ids),
             "cta_text": str(v.get("cta_text") or "").strip()[:60],
+            "emojis": clean_emojis(v.get("emojis"), ids),
         })
     if not result:
         result = [{"name": "полная версия", "hook_type": "", "hook_text": "", "caption": "",
@@ -588,7 +670,7 @@ def build_pieces(sequence, phrases, duration, cfg):
             groups = [[ws[0]]]
             for prev, w in zip(ws, ws[1:]):
                 skipped = any(x.get("filler") and prev["e"] <= x["s"] < w["s"] for x in p["words"])
-                if w["s"] - groups[-1][-1]["e"] > MAX_GAP or skipped:
+                if w["s"] - groups[-1][-1]["e"] > cfg.max_gap or skipped:
                     groups.append([w])
                 else:
                     groups[-1].append(w)
@@ -664,7 +746,7 @@ def _stem(w):
 
 
 def make_ass(pieces, words, hook_text, total, cfg, path, fixes=None, keywords=None,
-             callouts=None, cta_text=""):
+             callouts=None, cta_text="", emojis=None):
     """Пишет файл субтитров. Возвращает отрезки [начало, конец] с матом — их запикиваем.
     Все времена — в ускоренном ролике (делим на cfg.speed)."""
     sp = cfg.speed
@@ -735,11 +817,17 @@ def make_ass(pieces, words, hook_text, total, cfg, path, fixes=None, keywords=No
             intro = "{\\fscx80\\fscy80\\t(0,90,\\fscx100\\fscy100)}" if k == 0 else ""
             events.append(f"Dialogue: 0,{ass_time(s)},{ass_time(e)},Sub,,0,0,0,,{intro}{' '.join(parts)}")
 
-    if hook_text:
+    sfx, emoji_events = [], []
+    hook_on = bool(hook_text) and cfg.hook_style != "none"
+    if hook_on:
         hook_end = min(cfg.hook_seconds * sp, total)
-        events.append(f"Dialogue: 1,{ass_time(0)},{ass_time(hook_end)},Hook,,0,0,0,,"
+        style = "HookCap" if cfg.hook_style == "captions" else "Hook"
+        events.append(f"Dialogue: 1,{ass_time(0)},{ass_time(hook_end)},{style},,0,0,0,,"
                       "{\\fad(120,200)\\fscx85\\fscy85\\t(0,140,\\fscx100\\fscy100)}"
                       + wrap(hook_text.upper() if look["upper"] else hook_text))
+        sfx.append(["whoosh", max(0.0, hook_end - 0.25)])
+
+    cta_start = max(total - 3.0 * sp, total * 0.7) if (cfg.cta_card and cta_text and total > 6) else None
 
     # инфографика: крупная надпись, пока звучит фраза
     if cfg.callouts:
@@ -747,25 +835,47 @@ def make_ass(pieces, words, hook_text, total, cfg, path, fixes=None, keywords=No
             ws = [x for x in out_words if x["pid"] == c["phrase_id"]]
             if not ws:
                 continue
-            cs = max(ws[0]["s"], cfg.hook_seconds * sp if hook_text else 0)
+            cs = max(ws[0]["s"], cfg.hook_seconds * sp if hook_on else 0)
             ce = min(ws[-1]["e"] + 0.3, cs + 2.5)
-            if cfg.cta_card and cta_text and total > 6:
-                ce = min(ce, max(total - 3.0 * sp, total * 0.7) - 0.1)  # не налезаем на призыв
+            if cta_start is not None:
+                ce = min(ce, cta_start - 0.1)  # не налезаем на призыв
             if ce - cs < 0.6:
                 continue
-            txt = wrap(c["text"].upper(), 12)
-            events.append(f"Dialogue: 2,{ass_time(cs)},{ass_time(ce)},Callout,,0,0,0,,"
-                          "{\\fad(60,150)\\frz-4\\fscx30\\fscy30\\t(0,140,\\fscx118\\fscy118)"
-                          "\\t(140,240,\\fscx100\\fscy100)}" + txt)
+            style = "CalloutCap" if cfg.callout_style == "captions" else "Callout"
+            anim = ("{\\fad(60,150)\\fscx40\\fscy40\\t(0,140,\\fscx110\\fscy110)\\t(140,240,\\fscx100\\fscy100)}"
+                    if style == "CalloutCap" else
+                    "{\\fad(60,150)\\frz-4\\fscx30\\fscy30\\t(0,140,\\fscx118\\fscy118)\\t(140,240,\\fscx100\\fscy100)}")
+            txt = c["text"].upper() if look["upper"] or style == "Callout" else c["text"]
+            events.append(f"Dialogue: 2,{ass_time(cs)},{ass_time(ce)},{style},,0,0,0,,{anim}" + wrap(txt, 12))
+            sfx.append(["pop", cs])
+
+    # эмодзи над субтитрами
+    if cfg.emojis:
+        for em in emojis or []:
+            ws = [x for x in out_words if x["pid"] == em["phrase_id"]]
+            f = emoji_file(em.get("emoji"))
+            if not ws or not f:
+                continue
+            es = max(ws[0]["s"], cfg.hook_seconds * sp if hook_on else 0)
+            ee = min(es + 1.4 * sp, ws[-1]["e"] + 0.4, total)
+            if cta_start is not None:
+                ee = min(ee, cta_start - 0.1)
+            if ee - es < 0.5:
+                continue
+            emoji_events.append([str(f), es / sp, ee / sp])
+            sfx.append(["pop", es])
+
     # призыв в конце
-    if cfg.cta_card and cta_text and total > 6:
-        cs = max(total - 3.0 * sp, total * 0.7)
-        events.append(f"Dialogue: 3,{ass_time(cs)},{ass_time(total)},CTA,,0,0,0,,"
+    if cta_start is not None:
+        events.append(f"Dialogue: 3,{ass_time(cta_start)},{ass_time(total)},CTA,,0,0,0,,"
                       "{\\fad(150,0)\\fscx60\\fscy60\\t(0,160,\\fscx105\\fscy105)\\t(160,260,\\fscx100\\fscy100)}"
                       + wrap(cta_text.upper(), 18) + "\\N↓")
+        sfx.append(["whoosh", max(0.0, cta_start - 0.15)])
 
     align, margin = (5, 0) if cfg.position == "center" else (2, 560)
     f, color = look["font"], look["color"].replace("&H", "&H00")
+    hl = look["active"].replace("&H", "&H00")
+    big = int(look["size"] * 1.3)
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {W}
@@ -777,14 +887,18 @@ ScaledBorderAndShadow: yes
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Sub,{f},{look['size']},{color},{color},&H00000000,&H90000000,0,0,0,0,100,100,0,0,1,{look['outline']},{look['shadow']},{align},70,70,{margin},1
 Style: Hook,{f},74,&H00000000,&H00000000,&H0000D7FF,&H0000D7FF,0,0,0,0,100,100,0,0,3,24,0,8,90,90,330,1
+Style: HookCap,{f},{look['size']},{color},{color},&H00000000,&H90000000,0,0,0,0,100,100,0,0,1,{look['outline']},{look['shadow']},8,80,80,330,1
 Style: Callout,{f},116,&H0000D7FF,&H0000D7FF,&H00000000,&HA0000000,0,0,0,0,100,100,0,0,1,10,6,8,80,80,470,1
+Style: CalloutCap,{f},{big},{hl},{hl},&H00000000,&H90000000,0,0,0,0,100,100,0,0,1,{look['outline'] + 2},{look['shadow']},8,80,80,470,1
 Style: CTA,Montserrat Black,76,&H00FFFFFF,&H00FFFFFF,&H0046B400,&H0046B400,0,0,0,0,100,100,0,0,3,22,0,5,100,100,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
-    return [[a / sp, b / sp] for a, b in bleeps]
+    return {"bleeps": [[a / sp, b / sp] for a, b in bleeps],
+            "emojis": emoji_events,
+            "sfx": [[k, t / sp] for k, t in sfx] if cfg.sfx else []}
 
 
 def reframe_filter(info, cfg, zoom=False):
@@ -809,7 +923,7 @@ def pick_music(idx):
     return files[(idx - 1) % len(files)] if files else None
 
 
-def render_variant(src, info, pieces, ass_name, out_path, work, idx, progress, cfg, bleeps=None):
+def render_variant(src, info, pieces, ass_name, out_path, work, idx, progress, cfg, fx=None):
     list_lines = []
     for i, (a, b) in enumerate(pieces):
         name = f"v{idx}_p{i:03d}.mkv"
@@ -832,33 +946,68 @@ def render_variant(src, info, pieces, ass_name, out_path, work, idx, progress, c
     sp = cfg.speed
     total = sum(b - a for a, b in pieces) / sp
 
+    fx = fx or {}
+    bleeps, emojis, sfx = fx.get("bleeps") or [], fx.get("emojis") or [], fx.get("sfx") or []
     inputs = ["-f", "concat", "-safe", "0", "-i", f"v{idx}_list.txt"]
+    n_in = 1
+    music = pick_music(idx) if cfg.music else None
+    music_in = None
+    if music:
+        inputs += ["-stream_loop", "-1", "-i", str(music)]
+        music_in, n_in = n_in, n_in + 1
+
+    # --- видео: скорость, субтитры, эмодзи, полоска прогресса
     speed_v = f"setpts=PTS/{sp:.3f},fps=30," if sp > 1.001 else ""
-    fc = f"[0:v]{speed_v}subtitles={ass_name}:fontsdir=fonts"
+    fc = f"[0:v]{speed_v}subtitles={ass_name}:fontsdir=fonts[s0]"
+    last = "s0"
+    ey = (H // 2 - 330) if cfg.position == "center" else (H - 560 - 330)
+    for j, (png, a, b) in enumerate(emojis):
+        inputs += ["-loop", "1", "-framerate", "30", "-t", f"{total:.3f}", "-i", png]
+        fc += (f";[{n_in}:v]scale=200:-1,format=rgba,fade=in:st={a:.3f}:d=0.12:alpha=1,"
+               f"fade=out:st={max(a, b - 0.15):.3f}:d=0.15:alpha=1[e{j}];"
+               f"[{last}][e{j}]overlay=x=(W-w)/2:y='{ey}+60*max(0\\,1-(t-{a:.3f})/0.18)':"
+               f"enable='between(t,{a:.3f},{b:.3f})':eof_action=pass[s{j + 1}]")
+        last, n_in = f"s{j + 1}", n_in + 1
     if cfg.progress_bar:
-        fc += (f"[s];color=c=0xFFD700:s={W}x14:r=30[bar];"
-               f"[s][bar]overlay=x='-w+w*t/{total:.3f}':y=H-h:shortest=1")
-    fc += "[v];[0:a]" + (f"atempo={sp:.3f}," if sp > 1.001 else "") + "aresample=48000"
-    beep = None
+        fc += (f";color=c=0xFFD700:s={W}x14:r=30[bar];"
+               f"[{last}][bar]overlay=x='-w+w*t/{total:.3f}':y=H-h:shortest=1[vb]")
+        last = "vb"
+    fc += f";[{last}]null[v]"
+
+    # --- звук: скорость, мат, громкость, звуковые эффекты, музыка
+    fc += ";[0:a]" + (f"atempo={sp:.3f}," if sp > 1.001 else "") + "aresample=48000"
     if bleeps and cfg.censor in ("beep", "mute"):
         # глушим до loudnorm: после него время кадров звука сбивается
         cond = "+".join(f"between(t,{a - 0.03:.3f},{b + 0.03:.3f})" for a, b in bleeps)
         fc += f",volume=0:enable='{cond}'"
-        if cfg.censor == "beep":
-            beep = cond
-    fc += ",loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,aformat=channel_layouts=stereo"
-    if beep:
-        fc += ("[vo];sine=frequency=1000:sample_rate=48000,aformat=channel_layouts=stereo,volume=1.6,"
-               f"volume=0:enable='not({beep})'[bp];[vo][bp]amix=inputs=2:duration=first:normalize=0")
-    music = pick_music(idx) if cfg.music else None
-    if music:
-        inputs += ["-stream_loop", "-1", "-i", str(music)]
-        fc += (f",asplit=2[voice][sc];[1:a]aresample=48000,aformat=channel_layouts=stereo,"
+    fc += ",loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,aformat=channel_layouts=stereo[vo]"
+    mix = ["vo"]
+    if bleeps and cfg.censor == "beep":
+        cond = "+".join(f"between(t,{a - 0.03:.3f},{b + 0.03:.3f})" for a, b in bleeps)
+        fc += (";sine=frequency=1000:sample_rate=48000,aformat=channel_layouts=stereo,volume=1.6,"
+               f"volume=0:enable='not({cond})',atrim=end={total:.3f}[bp]")
+        mix.append("bp")
+    for k, (kind, t) in enumerate(sfx[:12]):
+        ms = int(max(0.0, t) * 1000)
+        if kind == "pop":
+            src_f = "sine=frequency=880:sample_rate=48000:duration=0.09,afade=t=out:st=0.01:d=0.08,volume=1.4"
+        else:
+            src_f = ("anoisesrc=duration=0.45:color=pink:sample_rate=48000:amplitude=0.6,"
+                     "bandpass=f=1800:w=1600,afade=t=in:d=0.2,afade=t=out:st=0.2:d=0.25,volume=0.9")
+        fc += f";{src_f},aformat=channel_layouts=stereo,adelay=delays={ms}:all=1[fx{k}]"
+        mix.append(f"fx{k}")
+    if len(mix) > 1:
+        fc += ";" + "".join(f"[{m}]" for m in mix) + f"amix=inputs={len(mix)}:duration=first:normalize=0[vm]"
+        voice = "vm"
+    else:
+        voice = "vo"
+    if music_in is not None:
+        fc += (f";[{voice}]asplit=2[voice][sc];[{music_in}:a]aresample=48000,aformat=channel_layouts=stereo,"
                f"volume={cfg.music_volume:.3f}[m];"
                "[m][sc]sidechaincompress=threshold=0.02:ratio=10:attack=15:release=350[md];"
                "[voice][md]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]")
     else:
-        fc += "[a]"
+        fc += f";[{voice}]alimiter=limit=0.97[a]"
     run(["ffmpeg", "-y", *inputs, "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
          "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
          "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-t", f"{total:.3f}",
@@ -870,6 +1019,9 @@ def render_variant(src, info, pieces, ass_name, out_path, work, idx, progress, c
 def safe_name(s):
     s = re.sub(r"[^\w\- ]+", "", s, flags=re.U).strip().replace(" ", "_")
     return s[:40] or "variant"
+
+
+PACES = {"natural": (0.45, 1.0), "fast": (0.32, 1.1), "extra": (0.2, 1.2)}  # темп: пауза, ускорение
 
 
 def apply_style(cfg, style):
@@ -902,8 +1054,21 @@ def apply_style(cfg, style):
             c.cta_card = bool(st["cta_card"])
         if "speed" in st:
             c.speed = max(1.0, min(1.3, float(st["speed"])))
+        pace = str(st.get("pace", "")).lower()
+        if pace in PACES:
+            c.max_gap, c.speed = PACES[pace]
+        if str(st.get("hook_style", "")).lower() in ("box", "captions", "none"):
+            c.hook_style = str(st["hook_style"]).lower()
+        if str(st.get("callout_style", "")).lower() in ("big", "captions"):
+            c.callout_style = str(st["callout_style"]).lower()
+        if "emojis_on" in st:
+            c.emojis = bool(st["emojis_on"])
+        if "sfx" in st:
+            c.sfx = bool(st["sfx"])
         if str(st.get("censor", "")).lower() in ("beep", "mute", "off"):
             c.censor = str(st["censor"]).lower()
+        if "speed" in st:  # явное ускорение важнее темпа
+            c.speed = max(1.0, min(1.3, float(st["speed"])))
     except (TypeError, ValueError):
         pass
     return c
@@ -925,7 +1090,7 @@ def load_state(work):
 
 def render_one(work, st, phrases, words, v, cfg, say, parent=None):
     """Монтирует один вариант и добавляет его в state.json."""
-    vcfg = apply_style(cfg, v.get("style"))
+    vcfg = apply_style(apply_style(cfg, load_prefs()["style"]), v.get("style"))  # запомненный стиль + правки
     info = st["info"]
     num = len(st["variants"]) + 1
     say(f"Монтирую ролик {num}: {v['name']}")
@@ -934,11 +1099,11 @@ def render_one(work, st, phrases, words, v, cfg, say, parent=None):
         raise RuntimeError("В ролике не осталось ни одной фразы.")
     total = sum(b - a for a, b in pieces)
     ass_name = f"v{num}.ass"
-    bleeps = make_ass(pieces, words, v["hook_text"], total, vcfg, work / ass_name,
-                      (v.get("style") or {}).get("fix_words"), v.get("keywords"),
-                      v.get("callouts"), v.get("cta_text", ""))
+    fx = make_ass(pieces, words, v["hook_text"], total, vcfg, work / ass_name,
+                  (v.get("style") or {}).get("fix_words"), v.get("keywords"),
+                  v.get("callouts"), v.get("cta_text", ""), v.get("emojis"))
     out = work / f"{num}_{safe_name(v['name'])}.mp4"
-    render_variant(st["source"], info, pieces, ass_name, out, work, num, say, vcfg, bleeps)
+    render_variant(st["source"], info, pieces, ass_name, out, work, num, say, vcfg, fx)
     rec = {**v, "num": num, "parent": parent, "path": str(out), "duration": round(total / vcfg.speed, 1)}
     st["variants"].append(rec)
     save_state(work, st)
@@ -1003,86 +1168,201 @@ def regenerate(workdir, instruction, cfg=None, progress=None):
     return new_variants(work, st, phrases, words, cfg, context, say)
 
 
-EDIT_PROMPT = """Ты — монтажёр коротких вертикальных видео. Есть готовый ролик, собранный из фраз расшифровки (по id).
-Автор просит правку. Верни новую версию ролика целиком.
+STYLE_HELP = """style — оформление (указывай только то, что меняешь):
+  preset: "hormozi" (жирный белый, жёлтая подсветка) | "fun" (круглый шрифт, по 2 слова, зелёная) | "clean" (спокойный);
+  position: "bottom" | "center" — где субтитры;
+  hook_style: "box" (чёрный текст на жёлтой плашке) | "captions" (тем же стилем, что субтитры) | "none" (без хука);
+  callout_style: "big" (крупный жёлтый наклонный) | "captions" (тем же стилем, что субтитры, крупнее);
+  uppercase: true/false; words_per_caption: 1–5; subtitles: true/false; hook_seconds: 1–8;
+  pace: "natural" | "fast" | "extra" — темп (насколько плотно режем паузы и ускоряем);
+  speed: 1.0–1.3; remove_pauses: true/false; zoom_cuts: true/false; progress_bar: true/false;
+  music: true/false; sfx: true/false (звуки «вжух»/«поп»); emojis_on: true/false; callouts_on: true/false;
+  cta_card: true/false; censor: "beep" | "mute" | "off";
+  fix_words: {"как распозналось": "как правильно"} — исправить слово в субтитрах."""
 
-Что можно менять:
-- sequence — итоговый порядок фраз (только id из расшифровки, любой порядок): убирать, добавлять, переставлять фразы;
-- hook_text — текст на экране в начале (до 7 слов; пустая строка — без текста);
-- post_caption — подпись к публикации;
-- name — 2–4 слова о варианте;
-- keywords — слова, которые подсвечиваются цветом в субтитрах;
-- callouts — крупные надписи поверх видео: [{"phrase_id": id, "text": "до 3 слов"}] (фраза должна быть в sequence);
-- cta_text — призыв на экране в конце (до 6 слов, пусто — без призыва);
-- style — стиль: subtitles (true/false — субтитры вкл/выкл), uppercase (true/false — заглавные),
-  words_per_caption (1–5 слов в строке), hook_seconds (1–8 — сколько секунд висит хук),
-  remove_pauses (true/false — вырезать паузы),
-  preset ("hormozi" — жирный белый с жёлтой подсветкой, "fun" — круглый шрифт, по 2 слова, зелёная подсветка,
-  "clean" — спокойный, обычные буквы), position ("bottom" — внизу, "center" — по центру),
-  zoom_cuts (true/false — приближение на склейках), progress_bar (true/false — полоска прогресса внизу),
-  music (true/false — фоновая музыка из папки music),
-  callouts_on (true/false — крупные надписи-инфографика), cta_card (true/false — призыв в конце),
-  censor ("beep" — запикать мат, "mute" — заглушить, "off" — оставить),
-  speed (1.0–1.3 — ускорение ролика, 1.0 — без ускорения),
-  fix_words — исправления слов в субтитрах: {"как распозналось": "как правильно"} (по одному слову).
+EDIT_PROMPT = """Ты — опытный монтажёр коротких вертикальных видео и внимательный помощник автора.
+Автор просит правку готового ролика простыми словами (часто голосом, с ошибками распознавания — понимай смысл).
+Ролик собран из фраз исходного видео. У каждой фразы есть id и время в исходнике (мм:сс). Фразы, которые уже в ролике, помечены *.
 
-Меняй только то, о чём просят; всё остальное оставь как было.
-Если просьбу выполнить нельзя (музыка, эффекты, перекрасить видео, обрезать часть фразы) — сделай что можешь и честно напиши об этом в comment.
+Как работать:
+1. Сначала пойми, что именно хочет автор, и перескажи это одной фразой в "understood".
+2. Если автор ссылается на момент («где я говорю про цену», «на 1:20», «в конце про доставку») — найди его в расшифровке
+   по смыслу и по времени. Если таких мест несколько или непонятно — не гадай: задай короткий вопрос в "questions"
+   (с вариантами, например «Про цену в 0:45 или в 1:30?») и не делай изменений.
+3. Изменения порядка фраз описывай операциями в "ops":
+   {"op": "add", "ids": [23, 24], "after": 7}     — добавить фразы после фразы 7 ("after": "start" — в начало, "end" — в конец;
+                                                      без "after" — по порядку исходника);
+   {"op": "remove", "ids": [3]}                   — убрать;
+   {"op": "move", "ids": [12], "after": "start"}  — переставить;
+   {"op": "replace", "ids": [...]}                — задать весь порядок заново (только если просят пересобрать).
+4. Тексты меняй в "set": hook_text (до 7 слов, "" — без хука), post_caption, name, keywords (слова для подсветки),
+   callouts ([{"phrase_id": id, "text": "до 3 слов"}] — крупные надписи), emojis ([{"phrase_id": id, "emoji": "🔥"}]),
+   cta_text (призыв в конце, "" — без призыва).
+5. Оформление — в "style".
+6. Если автор говорит «всегда», «везде», «по умолчанию», «запомни», «в следующий раз» — поставь "remember": true:
+   стиль сохранится для всех будущих роликов. Пожелания, которые не выражаются стилем
+   («хуки поагрессивнее», «не убирай шутки»), положи в "notes" — они тоже запомнятся.
+7. Меняй только то, о чём просят. Нельзя: резать слово посреди фразы, менять картинку, добавлять чужое видео —
+   честно скажи об этом в "comment".
+
+{style_help}
+Эмодзи только из списка: {emoji_list}
 
 Ответ — только JSON:
-{"name":"...","hook_text":"...","sequence":[...],"post_caption":"...","keywords":[...],"callouts":[...],"cta_text":"...","style":{...},"comment":"коротко, что изменил"}"""
+{"understood": "...", "questions": [], "ops": [], "set": {}, "style": {}, "remember": false, "notes": [], "comment": "..."}"""
+
+
+def mmss(t):
+    t = max(0, int(round(t)))
+    return f"{t // 60}:{t % 60:02d}"
+
+
+def transcript_text(workdir, mark=None):
+    """Расшифровка с id и временем — для правок и команды /text."""
+    st, phrases, _ = load_state(Path(workdir))
+    mark = set(mark or [])
+    return "\n".join(f"{'*' if p['id'] in mark else ' '}[{p['id']}] {mmss(p['start'])} {p['text']}" for p in phrases)
+
+
+def apply_ops(seq, ops, phrases):
+    by_id = {p["id"]: p for p in phrases}
+    seq = list(seq)
+    added = []
+
+    def place(ids, after):
+        nonlocal seq
+        ids = [i for i in ids if i not in seq]
+        if not ids:
+            return
+        if after == "start":
+            pos = 0
+        elif after == "end":
+            pos = len(seq)
+        elif isinstance(after, int) and after in seq:
+            pos = seq.index(after) + 1
+        else:  # по порядку исходника
+            t = by_id[ids[0]]["start"]
+            pos = next((k for k, x in enumerate(seq) if by_id[x]["start"] > t), len(seq))
+        seq[pos:pos] = ids
+
+    for op in ops or []:
+        if not isinstance(op, dict):
+            continue
+        kind = str(op.get("op", "")).lower()
+        ids = to_ids(op.get("ids"), set(by_id))
+        after = op.get("after")
+        if isinstance(after, str) and after.strip().lstrip("-").isdigit():
+            after = int(after)
+        if kind == "add":
+            before = set(seq)
+            place(ids, after)
+            added += [i for i in seq if i not in before]
+        elif kind == "remove":
+            seq = [x for x in seq if x not in ids]
+        elif kind == "move":
+            seq = [x for x in seq if x not in ids]
+            place(ids, after)
+        elif kind == "replace" and ids:
+            seq = ids
+    return seq, added
 
 
 def edit_variant(workdir, index, instruction, cfg=None, progress=None):
-    """Правка одного ролика по просьбе. index — номер в state.json (с нуля)."""
+    """Правка одного ролика. Возвращает {"rec": ролик} или {"questions": [...]} если нужно уточнить."""
     cfg = cfg or Cfg()
     say = progress or (lambda t: print(t, flush=True))
     work = Path(workdir)
     st, phrases, words = load_state(work)
     cur = st["variants"][index]
     by_id = {p["id"]: p for p in phrases}
-    lines = "\n".join(f"[{p['id']}] {p['start']:.1f}–{p['end']:.1f}с: {p['text']}" for p in phrases)
-    cur_lines = "\n".join(f"  [{i}] {by_id[i]['text']}" for i in cur["sequence"] if i in by_id)
-    user = (f"Расшифровка всего видео:\n{lines}\n\n"
-            f"Текущий ролик «{cur['name']}» ({cur.get('duration')} сек):\n"
-            f"hook_text: {cur['hook_text']}\n"
-            f"sequence (по порядку):\n{cur_lines}\n"
-            f"post_caption: {cur['caption']}\n"
+    ids = set(by_id)
+    cur_lines = "\n".join(f"  [{i}] {mmss(by_id[i]['start'])} {by_id[i]['text']}" for i in cur["sequence"] if i in by_id)
+    user = (f"{prefs_text()}"
+            f"Расшифровка исходного видео (* — уже в ролике):\n{transcript_text(work, cur['sequence'])}\n\n"
+            f"Текущий ролик «{cur['name']}» ({cur.get('duration')} сек), фразы по порядку:\n{cur_lines}\n"
+            f"hook_text: {cur['hook_text']}\npost_caption: {cur['caption']}\n"
             f"keywords: {json.dumps(cur.get('keywords') or [], ensure_ascii=False)}\n"
             f"callouts: {json.dumps(cur.get('callouts') or [], ensure_ascii=False)}\n"
+            f"emojis: {json.dumps(cur.get('emojis') or [], ensure_ascii=False)}\n"
             f"cta_text: {cur.get('cta_text', '')}\n"
             f"style: {json.dumps(cur.get('style') or {}, ensure_ascii=False)}\n\n"
             f"Просьба автора: {instruction}")
     say("Разбираю правку...")
-    res = llm_json([{"role": "system", "content": EDIT_PROMPT}, {"role": "user", "content": user}], cfg)
+    system = EDIT_PROMPT.replace("{style_help}", STYLE_HELP).replace("{emoji_list}", " ".join(EMOJI_LIST))
+    res = llm_json([{"role": "system", "content": system}, {"role": "user", "content": user}], cfg, effort="high")
 
-    ids = {p["id"] for p in phrases}
-    seq = to_ids(res.get("sequence"), ids) or cur["sequence"]
+    ops, sets = res.get("ops") or [], res.get("set") if isinstance(res.get("set"), dict) else {}
+    new_style = dict(res["style"]) if isinstance(res.get("style"), dict) else {}
+    questions = [str(q) for q in (res.get("questions") or []) if str(q).strip()]
+    if questions and not ops and not sets and not new_style:
+        return {"questions": questions, "understood": str(res.get("understood") or "")}
+
+    seq, added = apply_ops(cur["sequence"], ops, phrases)
+    if not seq:
+        seq = cur["sequence"]
     style = dict(cur.get("style") or {})
-    if isinstance(res.get("style"), dict):
-        new_style = dict(res["style"])
-        fixes = dict(style.get("fix_words") or {})
-        if isinstance(new_style.get("fix_words"), dict):
-            fixes.update(new_style.pop("fix_words"))
-        style.update(new_style)
-        if fixes:
-            style["fix_words"] = fixes
-            add_to_dictionary(fixes)  # запоминаем исправление для будущих видео
+    fixes = dict(style.get("fix_words") or {})
+    if isinstance(new_style.get("fix_words"), dict):
+        fixes.update(new_style.pop("fix_words"))
+    style.update(new_style)
+    if fixes:
+        style["fix_words"] = fixes
+        add_to_dictionary(fixes)  # запоминаем исправление для будущих видео
+    remembered = False
+    if res.get("remember") or res.get("notes"):
+        remember(new_style if res.get("remember") else None, res.get("notes"))
+        remembered = True
+
     v = {
-        "name": str(res.get("name") or cur["name"])[:60],
+        "name": str(sets.get("name") or cur["name"])[:60],
         "hook_type": cur.get("hook_type", ""),
-        "hook_text": str(res["hook_text"]).strip()[:80] if "hook_text" in res else cur["hook_text"],
-        "caption": str(res.get("post_caption") or cur["caption"]).strip(),
+        "hook_text": str(sets["hook_text"]).strip()[:80] if "hook_text" in sets else cur["hook_text"],
+        "caption": str(sets.get("post_caption") or cur["caption"]).strip(),
         "sequence": seq,
         "style": style,
-        "keywords": clean_keywords(res["keywords"]) if "keywords" in res else cur.get("keywords", []),
+        "keywords": clean_keywords(sets["keywords"]) if "keywords" in sets else cur.get("keywords", []),
         "score": cur.get("score"),
         "why": cur.get("why", ""),
-        "callouts": clean_callouts(res["callouts"], ids) if "callouts" in res else cur.get("callouts", []),
-        "cta_text": str(res["cta_text"]).strip()[:60] if "cta_text" in res else cur.get("cta_text", ""),
+        "callouts": clean_callouts(sets["callouts"], ids) if "callouts" in sets else cur.get("callouts", []),
+        "emojis": clean_emojis(sets["emojis"], ids) if "emojis" in sets else cur.get("emojis", []),
+        "cta_text": str(sets["cta_text"]).strip()[:60] if "cta_text" in sets else cur.get("cta_text", ""),
         "comment": str(res.get("comment") or "").strip()[:400],
     }
-    return render_one(work, st, phrases, words, v, cfg, say, parent=cur["num"])
+    removed = [i for i in cur["sequence"] if i not in seq]
+    report = []
+    if res.get("understood"):
+        report.append(f"Понял так: {str(res['understood'])[:300]}")
+    for i in added:
+        report.append(f"+ добавил {mmss(by_id[i]['start'])} «{by_id[i]['text'][:70]}»")
+    for i in removed:
+        report.append(f"− убрал {mmss(by_id[i]['start'])} «{by_id[i]['text'][:70]}»")
+    if remembered:
+        report.append("💾 Запомнил для следующих роликов.")
+    v["report"] = "\n".join(report)
+    rec = render_one(work, st, phrases, words, v, cfg, say, parent=cur["num"])
+    return {"rec": rec}
+
+
+PREFS_PROMPT = """Автор задаёт постоянные настройки своих роликов простыми словами.
+Преврати это в настройки. {style_help}
+Пожелания, которые не выражаются стилем, — в notes_add (коротко, как правило для монтажёра).
+Если просит забыть/убрать пожелание — в notes_remove (ключевые слова).
+Текущие настройки: {current}
+Ответ — только JSON: {"style": {}, "notes_add": [], "notes_remove": [], "reply": "коротко, что запомнил"}"""
+
+
+def set_prefs_from_text(text, cfg=None):
+    cfg = cfg or Cfg()
+    p = load_prefs()
+    res = llm_json([{"role": "system", "content": PREFS_PROMPT.replace("{style_help}", STYLE_HELP).replace(
+        "{current}", json.dumps(p, ensure_ascii=False))},
+        {"role": "user", "content": text}], cfg, effort="medium")
+    style = res.get("style") if isinstance(res.get("style"), dict) else {}
+    fixes = style.pop("fix_words", None)
+    if isinstance(fixes, dict):
+        add_to_dictionary(fixes)
+    p = remember(style, res.get("notes_add"), res.get("notes_remove"))
+    return str(res.get("reply") or "Запомнил."), p
 
 
 if __name__ == "__main__":

@@ -54,6 +54,14 @@ HELP = """Привет! Пришли мне видео (лучше файлом,
 • «добавь полоску прогресса» / «без приближений» / «без музыки»
 • «добавь надпись 200 СЕМЕЙ, когда говорю про семьи» / «убери призыв в конце»
 • «не запикивай мат» / «мат просто заглушить»
+• «добавь момент, где я говорю про доставку» / «добавь 1:20–1:35 после первой фразы»
+• «хук и надписи сделай как субтитры» / «темп быстрее» / «добавь эмодзи» / «без звуков»
+Если бот не уверен, он переспросит — просто ответь на его вопрос.
+
+💾 ЗАПОМНИТЬ НАВСЕГДА: в правке скажи «всегда…» или напиши боту отдельно:
+«всегда хук тем же стилем, что субтитры», «запомни: ролики не длиннее 30 секунд».
+/style — что запомнено, /style сброс — забыть.
+📝 /text — ответь этой командой на ролик, пришлю расшифровку с временем.
 Каждая правка — новый ролик, старый остаётся.
 
 🔁 ЕЩЁ ВАРИАНТЫ: ответь на своё исходное видео, например «сделай ещё 3 варианта, посмешнее».
@@ -74,9 +82,9 @@ def map_load():
         return {}
 
 
-def map_set(chat_id, msg_id, job, index):
+def map_set(chat_id, msg_id, job, index, pending=""):
     m = map_load()
-    m[f"{chat_id}:{msg_id}"] = [str(job), index]
+    m[f"{chat_id}:{msg_id}"] = [str(job), index, pending]
     JOBS.mkdir(exist_ok=True)
     MAP_FILE.write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
 
@@ -84,7 +92,7 @@ def map_set(chat_id, msg_id, job, index):
 def map_get(chat_id, msg_id):
     ref = map_load().get(f"{chat_id}:{msg_id}")
     if ref and Path(ref[0], "state.json").exists():
-        return Path(ref[0]), ref[1]
+        return Path(ref[0]), ref[1], (ref[2] if len(ref) > 2 else "")
     return None
 
 
@@ -143,6 +151,8 @@ async def send_clip(e, job, rec, extra=""):
         cap += f"Оценка: {rec['score']}/10" + (f" — {rec['why']}" if rec.get("why") else "") + "\n"
     if extra:
         cap += extra + "\n"
+    if rec.get("report"):
+        cap += rec["report"] + "\n"
     cap += f"Хук: {rec['hook_text'] or '—'}\n\n{rec['caption']}"
     msg = await client.send_file(e.chat_id, rec["path"], caption=cap[:1000],
                                  supports_streaming=True, reply_to=e.id)
@@ -161,6 +171,46 @@ async def on_id(e):
 
 
 RESTART_NOTE = JOBS / "restart_note.json"
+PREF_WORDS = re.compile(r"^(всегда|везде|запомни|по умолчанию|в следующий раз|больше не|никогда|теперь всегда)", re.I)
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/text"))
+async def on_text_cmd(e):
+    """Ответь /text на ролик или исходное видео — пришлю расшифровку с временем."""
+    if not allowed(e.sender_id):
+        return
+    ref = map_get(e.chat_id, e.reply_to_msg_id) if e.is_reply else None
+    if not ref:
+        await e.reply("Ответь командой /text на ролик или на своё исходное видео.")
+        return
+    job, index, _ = ref
+    st_, _, _ = clipper.load_state(job)
+    mark = st_["variants"][index]["sequence"] if index >= 0 else []
+    text = clipper.transcript_text(job, mark)
+    path = Path(job) / "расшифровка.txt"
+    path.write_text("* — фраза есть в этом ролике. Можно писать: «добавь момент 1:20», «убери фразу 14».\n\n"
+                    + text, encoding="utf-8")
+    await client.send_file(e.chat_id, str(path), reply_to=e.id, caption="Расшифровка с временем")
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/style"))
+async def on_style(e):
+    """/style — что я запомнил; /style сброс — забыть; /style <пожелание> — запомнить."""
+    if not allowed(e.sender_id):
+        return
+    arg = (e.raw_text or "")[6:].strip()
+    if arg.lower() in ("сброс", "reset", "забудь"):
+        clipper.save_prefs({"style": {}, "notes": []})
+        await e.reply("Забыл все запомненные настройки.")
+        return
+    if arg:
+        reply, p = await asyncio.to_thread(clipper.set_prefs_from_text, arg)
+        await e.reply("💾 " + reply)
+        return
+    p = clipper.load_prefs()
+    lines = [f"• {k}: {v}" for k, v in p["style"].items()] + [f"• {n}" for n in p["notes"]]
+    await e.reply("Что я запомнил:\n" + ("\n".join(lines) or "пока ничего") +
+                  "\n\nНапиши, например: «всегда хук тем же стилем, что субтитры» или /style сброс")
 
 
 @client.on(events.NewMessage(incoming=True, pattern=r"^/dict"))
@@ -263,7 +313,7 @@ async def on_reply(e):
         await e.reply("Не нашёл этот ролик. Ответь именно на ролик от бота "
                       f"(или на своё исходное видео). Ролики хранятся {int(KEEP_DAYS)} дн.")
         return
-    job, index = ref
+    job, index, pending = ref
     m = e.message
     if not (m.raw_text or m.voice or m.audio):
         await e.reply("Напиши или надиктуй голосом, что поправить.")
@@ -282,6 +332,8 @@ async def on_reply(e):
                     return
                 await e.reply(f"Понял так: «{instruction}»")
 
+            if pending:  # это ответ на уточняющий вопрос бота
+                instruction = f"{pending}\nУточнение автора: {instruction}"
             if index < 0:  # ответ на исходное видео — новые варианты
                 results = await asyncio.to_thread(clipper.regenerate, job, instruction,
                                                   clipper.Cfg(), st.from_thread)
@@ -289,8 +341,17 @@ async def on_reply(e):
                     await send_clip(e, job, rec)
                 await st.set(f"✅ Ещё {len(results)} вариантов готово.", force=True)
             else:
-                rec = await asyncio.to_thread(clipper.edit_variant, job, index, instruction,
+                res = await asyncio.to_thread(clipper.edit_variant, job, index, instruction,
                                               clipper.Cfg(), st.from_thread)
+                if "questions" in res:  # бот не уверен — спрашивает, а не гадает
+                    text = "❓ Уточни, пожалуйста:\n" + "\n".join(f"• {q}" for q in res["questions"])
+                    if res.get("understood"):
+                        text = f"Понял так: {res['understood']}\n\n" + text
+                    q = await e.reply(text + "\n\nОтветь на это сообщение.")
+                    map_set(e.chat_id, q.id, job, index, instruction)
+                    await st.set("Жду уточнения.", force=True)
+                    return
+                rec = res["rec"]
                 extra = f"Правка ролика {rec['parent']}"
                 if rec.get("comment"):
                     extra += f": {rec['comment']}"
@@ -305,9 +366,16 @@ async def on_reply(e):
 @client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private and not e.is_reply and not is_video(e.message)
                              and not (e.raw_text or "").startswith("/")))
 async def on_text(e):
-    if allowed(e.sender_id):
-        await e.reply("Пришли видео — сделаю варианты.\n"
-                      "Чтобы поправить ролик — ответь (reply) на него текстом или голосом.")
+    if not allowed(e.sender_id):
+        return
+    text = (e.raw_text or "").strip()
+    if PREF_WORDS.match(text):  # «всегда делай…», «запомни…» — постоянные настройки
+        reply, _ = await asyncio.to_thread(clipper.set_prefs_from_text, text)
+        await e.reply("💾 " + reply + "\nПосмотреть всё: /style")
+        return
+    await e.reply("Пришли видео — сделаю варианты.\n"
+                  "Поправить ролик — ответь (reply) на него текстом или голосом.\n"
+                  "Запомнить на будущее — начни с «всегда…» или «запомни…».")
 
 
 if __name__ == "__main__":
