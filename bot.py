@@ -159,7 +159,7 @@ RESTART_NOTE = JOBS / "restart_note.json"
 @client.on(events.NewMessage(incoming=True, pattern=r"^/version"))
 async def on_version(e):
     v = updater.local_version()
-    await e.reply(f"Версия: {v[:7] if v else 'первая установка (ещё не обновлялся)'}")
+    await e.reply(f"Версия: {v or 'неизвестна'}")
 
 
 @client.on(events.NewMessage(incoming=True, pattern=r"^/update"))
@@ -189,7 +189,7 @@ async def send_restart_note():
         try:
             chat = json.loads(RESTART_NOTE.read_text(encoding="utf-8"))["chat"]
             v = updater.local_version()
-            await client.send_message(chat, f"✅ Бот перезапущен, версия {v[:7]}.")
+            await client.send_message(chat, f"✅ Бот перезапущен, версия {v}.")
         except Exception:
             pass
         RESTART_NOTE.unlink(missing_ok=True)
