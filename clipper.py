@@ -542,10 +542,23 @@ SYSTEM_PROMPT = """Ты — сильный монтажёр коротких в�
 
 def parse_json(text):
     text = (text or "").strip()
+    text = re.sub(r"^```(?:json)?|```$", "", text, flags=re.M).strip()
     m = re.search(r"\{.*\}", text, re.S)
     if not m:
-        raise ValueError("нет JSON в ответе")
-    return json.loads(m.group(0))
+        if "{" not in text:
+            raise ValueError("пустой ответ (нейросеть не уложилась)" if not text else "нет JSON в ответе")
+        m = re.search(r"\{.*", text, re.S)  # ответ обрезан — попробуем починить
+    try:
+        return json.loads(m.group(0))
+    except json.JSONDecodeError:
+        try:  # чиним мелкие ошибки: пропущенные запятые, кавычки, обрезанный конец
+            from json_repair import repair_json
+            fixed = repair_json(m.group(0), return_objects=True)
+            if isinstance(fixed, dict) and fixed:
+                return fixed
+        except ImportError:
+            pass
+        raise
 
 
 def make_plan(phrases, duration, cfg, context):
@@ -556,21 +569,44 @@ def make_plan(phrases, duration, cfg, context):
             f"Нужно роликов: {cfg.variants}\n\nРасшифровка:\n{lines}")
     own = own_broll()
     own_txt = ("    Свои ролики автора: " + ", ".join(own[:60])) if own else "    Своих роликов у автора пока нет."
-    messages = [{"role": "system", "content": SYSTEM_PROMPT.format(
-        n=cfg.variants, emoji_list=" ".join(EMOJI_LIST), own_broll=own_txt)},
-                {"role": "user", "content": user}]
-    return llm_json(messages, cfg)
+    def ask(n, extra=""):
+        messages = [{"role": "system", "content": SYSTEM_PROMPT.format(
+            n=n, emoji_list=" ".join(EMOJI_LIST), own_broll=own_txt)},
+                    {"role": "user", "content": user.replace(f"Нужно роликов: {cfg.variants}", f"Нужно роликов: {n}")
+                     + extra}]
+        return llm_json(messages, cfg, effort="medium")
+
+    try:
+        plan = ask(cfg.variants)
+        if (plan.get("variants") or []):
+            return plan
+    except Exception:
+        pass
+    # запасной путь: по одному ролику — короткие ответы почти не ломаются
+    variants, kinds, last_err = [], ["quote", "question", "result", "short", "pain"], None
+    for i in range(cfg.variants):
+        kind = kinds[i % len(kinds)]
+        try:
+            v = ask(1, f"\n\nСделай ОДИН ролик с хуком типа \"{kind}\".")
+            variants += (v.get("variants") or [])[:1]
+        except Exception as ex:
+            last_err = ex
+    if not variants and last_err:
+        raise last_err
+    return {"variants": variants}
 
 
 def llm_json(messages, cfg, effort=None):
     errors = []
     for model in [m for m in (cfg.llm_model, cfg.llm_fallback) if m]:
-        for json_mode, use_effort in ((True, True), (False, True), (False, False)):
-            body = {"model": model, "messages": messages, "temperature": 0.6}
+        for json_mode, use_effort in ((False, True), (True, True), (False, False)):
+            body = {"model": model, "messages": messages, "temperature": 0.5,
+                    "max_completion_tokens": 16000}
             if json_mode:
                 body["response_format"] = {"type": "json_object"}
-            if effort and use_effort and "gpt-oss" in model:
-                body["reasoning_effort"] = effort
+            if use_effort and "gpt-oss" in model:
+                # размышления тоже тратят лимит ответа — для больших ответов думаем умеренно
+                body["reasoning_effort"] = effort or "medium"
                 body["include_reasoning"] = False
             try:
                 res = groq_call("/chat/completions", cfg, lambda: {"json": body})
