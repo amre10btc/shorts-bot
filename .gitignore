@@ -6,3 +6,4 @@ output/
 *.session-journal
 __pycache__/
 music/
+dictionary.txt

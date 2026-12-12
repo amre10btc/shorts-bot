@@ -62,6 +62,10 @@ class Cfg:
         self.progress_bar = env("PROGRESS_BAR", "0") == "1"
         self.music = env("MUSIC", "1") == "1"
         self.music_volume = float(env("MUSIC_VOLUME", "0.12") or 0.12)
+        self.censor = env("CENSOR", "beep").lower()      # beep / mute / off
+        self.callouts = env("CALLOUTS", "1") == "1"
+        self.cta_card = env("CTA_CARD", "1") == "1"
+        self.cleanup = env("TRANSCRIPT_CLEANUP", "1") == "1"
         self.upper = None            # None = как в стиле
         self.words_per_caption = None
         self.hook_seconds = float(env("HOOK_SECONDS", "3") or 3)
@@ -113,8 +117,10 @@ def probe(path):
 
 
 def extract_audio(video, out):
-    run(["ffmpeg", "-y", "-i", video, "-vn", "-ac", "1", "-ar", "16000",
-         "-c:a", "libmp3lame", "-b:a", "48k", out])
+    # чистим звук для распознавания: убираем гул и шум, выравниваем громкость
+    run(["ffmpeg", "-y", "-i", video, "-vn",
+         "-af", "highpass=f=80,lowpass=f=8000,afftdn=nf=-25,dynaudnorm=f=150:g=15",
+         "-ac", "1", "-ar", "16000", "-c:a", "libmp3lame", "-b:a", "64k", out])
     if out.stat().st_size > 24 * 1024 * 1024:
         raise RuntimeError("Видео слишком длинное для бесплатной расшифровки (больше ~60 минут).")
 
@@ -153,8 +159,9 @@ def transcribe(audio, cfg):
             ("timestamp_granularities[]", "segment")]
     if cfg.language:
         data.append(("language", cfg.language))
-    if cfg.whisper_prompt:
-        data.append(("prompt", cfg.whisper_prompt))
+    vocab = [x for x in [cfg.whisper_prompt] + list(dict.fromkeys(load_dictionary().values())) if x]
+    if vocab:
+        data.append(("prompt", ", ".join(vocab)[:800]))
     return groq_call("/audio/transcriptions", cfg, lambda: {
         "data": data, "files": {"file": (audio.name, open(audio, "rb"), "application/octet-stream")}})
 
@@ -170,21 +177,151 @@ def transcribe_text(path, cfg):
     return (res.get("text") or "").strip()
 
 
+HALLUCINATIONS = re.compile(
+    r"субтитр|продолжение следует|редактор|корректор|dimatorzok|подписывайтесь на канал|"
+    r"спасибо за (просмотр|внимание)\W*$|amara\.org|семкин|егорова", re.I)
+
+
+def segment_at(segs, t):
+    for sg in segs:
+        if float(sg["start"]) - 0.05 <= t <= float(sg["end"]) + 0.05:
+            return sg
+    return None
+
+
+def judge_segment(sg):
+    """ok / hide (неразборчиво — без субтитров) / drop (выдумка распознавания)."""
+    text = (sg.get("text") or "").strip()
+    nsp = float(sg.get("no_speech_prob") or 0)
+    lp = float(sg.get("avg_logprob") or 0)
+    cr = float(sg.get("compression_ratio") or 0)
+    if HALLUCINATIONS.search(text) and (nsp > 0.3 or lp < -0.6 or len(text.split()) < 8):
+        return "drop"
+    if (nsp > 0.6 and lp < -0.7) or cr > 2.6:
+        return "drop"
+    if lp < -1.0:
+        return "hide"
+    return "ok"
+
+
+# ---------------------------------------------------------------- словарь и мат
+DICT_FILE = BASE / "dictionary.txt"
+
+
+def load_dictionary():
+    """dictionary.txt: строки «как распозналось = как правильно»."""
+    d = {}
+    if DICT_FILE.exists():
+        for line in DICT_FILE.read_text(encoding="utf-8-sig").splitlines():
+            if "=" in line and not line.strip().startswith("#"):
+                a, b = line.split("=", 1)
+                if a.strip() and b.strip():
+                    d[a.strip().lower()] = b.strip()
+    return d
+
+
+def add_to_dictionary(fixes):
+    d = load_dictionary()
+    new = {k: v for k, v in fixes.items() if str(k).strip() and str(k).lower().strip() not in d}
+    if new:
+        with open(DICT_FILE, "a", encoding="utf-8") as f:
+            for k, v in new.items():
+                f.write(f"{str(k).strip()} = {str(v).strip()}\n")
+
+
+MAT = re.compile(
+    r"ху[йяеию]|пизд|п[ие]зд[аеуы]|^(за|на|по|у|вы|въ|до|от|отъ|про|съ|раз|разъ|под|подъ|об|недо)?[её]б[аеиоуыёлн]|"
+    r"^бля|мудак|мудил|залуп|пид[оа]р|гандон|шлюх|^су(ка|ки|ку|кой|чка|чара)$|^[её]б$", re.I)
+
+
+def is_mat(word, extra=()):
+    w = word.lower().replace("ё", "е").strip(" ,.;:!?—-«»\"'")
+    return bool(w) and (bool(MAT.search(w)) or w in extra)
+
+
+def mask(word):
+    core = word.strip(" ,.;:!?—-«»\"'")
+    return core[:1] + "*" * max(2, len(core) - 1) if core else word
+
+
+CLEANUP_PROMPT = """Ты — корректор автоматической расшифровки речи (русский и казахский) для субтитров.
+Тебе дают фразы с id. Найди:
+1. fixes — слова, распознанные явно неправильно (по смыслу и контексту: названия, бренды, термины ниши, имена).
+   Только когда уверен. По одному слову: {"id": 3, "from": "Астона", "to": "Астана"}. "from" — точно как в тексте.
+2. unclear — id фраз, которые бессмысленны или похожи на мусор распознавания (их не покажем в субтитрах).
+3. profanity — нецензурные слова (мат) на русском и казахском, точно как записаны в тексте.
+Ничего не переписывай ради стиля. Ответ — только JSON: {"fixes": [], "unclear": [], "profanity": []}"""
+
+
+def make_cleanup(phrases, cfg, context):
+    lines = "\n".join(f"[{p['id']}] {p['text']}" for p in phrases)
+    res = llm_json([{"role": "system", "content": CLEANUP_PROMPT},
+                    {"role": "user", "content": f"Контекст автора: {context or 'нет'}\n\n{lines}"}], cfg)
+    return {"fixes": res.get("fixes") or [], "unclear": res.get("unclear") or [],
+            "profanity": [str(x).lower().replace("ё", "е") for x in res.get("profanity") or []]}
+
+
+def apply_cleanup(phrases, words, cleanup):
+    """Исправления слов, скрытие неразборчивого, пометка мата."""
+    cleanup = cleanup or {}
+    by_id = {p["id"]: p for p in phrases}
+    dictionary = load_dictionary()
+    for fx in cleanup.get("fixes") or []:
+        try:
+            p = by_id.get(int(fx.get("id")))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        frm, to = str(fx.get("from") or "").strip(), str(fx.get("to") or "").strip()
+        if not p or not frm or not to or len(frm.split()) != 1 or len(to.split()) > 2:
+            continue
+        for w in p["words"]:
+            core = w["w"].strip(" ,.;:!?—-«»\"'")
+            if core.lower() == frm.lower():
+                w["w"] = w["w"].replace(core, to)
+    for w in words:
+        core = w["w"].strip(" ,.;:!?—-«»\"'")
+        if core.lower() in dictionary:
+            w["w"] = w["w"].replace(core, dictionary[core.lower()])
+    unclear = set()
+    for x in cleanup.get("unclear") or []:
+        try:
+            unclear.add(int(x))
+        except (TypeError, ValueError):
+            pass
+    extra = set(cleanup.get("profanity") or [])
+    for p in phrases:
+        for w in p["words"]:
+            if p["id"] in unclear:
+                w["hide"] = True
+            w["bad"] = is_mat(w["w"], extra)
+        p["text"] = " ".join(w["w"] for w in p["words"])
+        if all(w.get("hide") for w in p["words"]):
+            p["text"] = "[неразборчиво] " + p["text"]
+
+
 def build_phrases(tr):
     """Слова с таймкодами -> короткие фразы (до ~7 сек) для выбора хуков."""
     segs = [s for s in (tr.get("segments") or []) if (s.get("text") or "").strip()]
     words = []
     for w in tr.get("words") or []:
         t = (w.get("word") or "").strip()
-        if t:
-            words.append({"w": t, "s": float(w["start"]), "e": float(w["end"])})
+        if not t:
+            continue
+        st, en = float(w["start"]), float(w["end"])
+        seg = segment_at(segs, (st + en) / 2)
+        verdict = judge_segment(seg) if seg else "ok"
+        if verdict == "drop":      # галлюцинация Whisper («Субтитры сделал…» и т.п.)
+            continue
+        words.append({"w": t, "s": st, "e": en, "hide": verdict == "hide"})
     if not words:  # запасной вариант: равномерно раскидываем слова сегмента
         for s in segs:
             toks = s["text"].split()
             st, en = float(s["start"]), float(s["end"])
             step = (en - st) / max(len(toks), 1)
             for i, t in enumerate(toks):
-                words.append({"w": t, "s": st + i * step, "e": st + (i + 1) * step})
+                if judge_segment(s) != "drop":
+                    words.append({"w": t, "s": st + i * step, "e": st + (i + 1) * step,
+                                  "hide": judge_segment(s) == "hide"})
     words.sort(key=lambda x: x["s"])
     if not words:
         raise RuntimeError("В видео не распознана речь.")
@@ -194,7 +331,10 @@ def build_phrases(tr):
 
     def close():
         if cur:
-            phrases.append({"id": len(phrases), "start": cur[0]["s"], "end": cur[-1]["e"],
+            pid = len(phrases)
+            for x in cur:
+                x["pid"] = pid
+            phrases.append({"id": pid, "start": cur[0]["s"], "end": cur[-1]["e"],
                             "text": " ".join(x["w"] for x in cur), "words": list(cur)})
             cur.clear()
 
@@ -233,9 +373,13 @@ SYSTEM_PROMPT = """Ты — сильный монтажёр коротких в�
 8. name — 2–4 слова, чем этот вариант отличается.
 9. keywords — 3–6 ключевых слов из речи (как они звучат в расшифровке): продукт, выгода, цифры. Они будут подсвечены цветом в субтитрах.
 10. score — оценка вирусного потенциала от 1 до 10, why — одна короткая фраза, почему такая оценка.
+11. callouts — 0–3 «инфографики»: крупная надпись поверх видео, когда звучит цифра, факт или главная выгода.
+    {"phrase_id": 5, "text": "200 СЕМЕЙ"} — до 3 слов, только для фраз из этого ролика. Не ставь на первую фразу.
+12. cta_text — короткий призыв на экране в конце (до 6 слов), например «Пиши ЗЕЛЕНЬ в директ». Пусто, если призыва нет.
+Фразы с пометкой [неразборчиво] лучше не использовать.
 
 Ответ — только JSON без пояснений:
-{{"variants":[{{"name":"...","hook_type":"quote","hook_text":"...","hook_segments":[12],"body_segments":[0,1,2,5],"post_caption":"...","keywords":["..."],"score":8,"why":"..."}}]}}"""
+{{"variants":[{{"name":"...","hook_type":"quote","hook_text":"...","hook_segments":[12],"body_segments":[0,1,2,5],"post_caption":"...","keywords":["..."],"score":8,"why":"...","callouts":[{{"phrase_id":5,"text":"..."}}],"cta_text":"..."}}]}}"""
 
 
 def parse_json(text):
@@ -289,6 +433,21 @@ def clean_keywords(xs):
     return [str(x).strip()[:30] for x in (xs or []) if str(x).strip()][:8]
 
 
+def clean_callouts(xs, ids):
+    out = []
+    for c in xs or []:
+        if not isinstance(c, dict):
+            continue
+        try:
+            pid = int(c.get("phrase_id"))
+        except (TypeError, ValueError):
+            continue
+        text = str(c.get("text") or "").strip()[:30]
+        if pid in ids and text:
+            out.append({"phrase_id": pid, "text": text})
+    return out[:3]
+
+
 def clean_score(x):
     try:
         return max(1, min(10, int(round(float(x)))))
@@ -314,6 +473,8 @@ def clean_plan(plan, phrases, cfg):
             "keywords": clean_keywords(v.get("keywords")),
             "score": clean_score(v.get("score")),
             "why": str(v.get("why") or "").strip()[:150],
+            "callouts": clean_callouts(v.get("callouts"), ids),
+            "cta_text": str(v.get("cta_text") or "").strip()[:60],
         })
     if not result:
         result = [{"name": "полная версия", "hook_type": "", "hook_text": "", "caption": "",
@@ -407,13 +568,15 @@ def _stem(w):
     return w[:max(4, len(w) - 2)] if len(w) > 4 else w
 
 
-def make_ass(pieces, words, hook_text, total, cfg, path, fixes=None, keywords=None):
+def make_ass(pieces, words, hook_text, total, cfg, path, fixes=None, keywords=None,
+             callouts=None, cta_text=""):
+    """Пишет файл субтитров. Возвращает отрезки [начало, конец] с матом — их запикиваем."""
     look = look_for(cfg)
     fixes = {str(k).lower().strip(): str(v) for k, v in (fixes or {}).items() if str(k).strip()}
     key_stems = {_stem(k) for kw in (keywords or []) for k in str(kw).split() if len(k) > 2}
 
     # слова исходника -> время в новом ролике
-    out_words, t0 = [], 0.0
+    out_words, t0, bleeps = [], 0.0, []
     for a, b in pieces:
         for w in words:
             mid = (w["s"] + w["e"]) / 2
@@ -422,17 +585,21 @@ def make_ass(pieces, words, hook_text, total, cfg, path, fixes=None, keywords=No
                 e = t0 + min(b, w["e"]) - a
                 txt = w["w"].strip(" ,.;:—-«»\"")
                 txt = fixes.get(txt.lower(), txt)
+                if w.get("bad"):
+                    bleeps.append([s, max(e, s + 0.15)])
+                    txt = mask(txt)
                 if txt:
                     low = txt.lower()
                     is_key = bool(re.search(r"\d", txt)) or low in MONEY_WORDS or _stem(txt) in key_stems
                     out_words.append({"w": txt.upper() if look["upper"] else txt, "s": s,
-                                      "e": max(e, s + 0.05), "key": is_key,
+                                      "e": max(e, s + 0.05), "key": is_key and not w.get("bad"),
+                                      "hide": bool(w.get("hide")), "pid": w.get("pid"),
                                       "end": bool(re.search(r"[.!?…]$", w["w"].strip()))})
         t0 += b - a
 
     chunks, cur = [], []
     max_chars = 15 if look["size"] >= 80 else 20
-    for w in out_words:
+    for w in [x for x in out_words if not x["hide"]]:  # неразборчивое не подписываем
         if cur and (len(cur) >= look["words"]
                     or sum(len(x["w"]) + 1 for x in cur) + len(w["w"]) > max_chars
                     or w["s"] - cur[-1]["e"] > 0.3
@@ -474,6 +641,29 @@ def make_ass(pieces, words, hook_text, total, cfg, path, fixes=None, keywords=No
                       "{\\fad(120,200)\\fscx85\\fscy85\\t(0,140,\\fscx100\\fscy100)}"
                       + wrap(hook_text.upper() if look["upper"] else hook_text))
 
+    # инфографика: крупная надпись, пока звучит фраза
+    if cfg.callouts:
+        for c in callouts or []:
+            ws = [x for x in out_words if x["pid"] == c["phrase_id"]]
+            if not ws:
+                continue
+            cs = max(ws[0]["s"], cfg.hook_seconds if hook_text else 0)
+            ce = min(ws[-1]["e"] + 0.3, cs + 2.5)
+            if cfg.cta_card and cta_text and total > 6:
+                ce = min(ce, max(total - 3.0, total * 0.7) - 0.1)  # не налезаем на призыв
+            if ce - cs < 0.6:
+                continue
+            txt = wrap(c["text"].upper(), 12)
+            events.append(f"Dialogue: 2,{ass_time(cs)},{ass_time(ce)},Callout,,0,0,0,,"
+                          "{\\fad(60,150)\\frz-4\\fscx30\\fscy30\\t(0,140,\\fscx118\\fscy118)"
+                          "\\t(140,240,\\fscx100\\fscy100)}" + txt)
+    # призыв в конце
+    if cfg.cta_card and cta_text and total > 6:
+        cs = max(total - 3.0, total * 0.7)
+        events.append(f"Dialogue: 3,{ass_time(cs)},{ass_time(total)},CTA,,0,0,0,,"
+                      "{\\fad(150,0)\\fscx60\\fscy60\\t(0,160,\\fscx105\\fscy105)\\t(160,260,\\fscx100\\fscy100)}"
+                      + wrap(cta_text.upper(), 18) + "\\N↓")
+
     align, margin = (5, 0) if cfg.position == "center" else (2, 560)
     f, color = look["font"], look["color"].replace("&H", "&H00")
     header = f"""[Script Info]
@@ -487,11 +677,14 @@ ScaledBorderAndShadow: yes
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Sub,{f},{look['size']},{color},{color},&H00000000,&H90000000,0,0,0,0,100,100,0,0,1,{look['outline']},{look['shadow']},{align},70,70,{margin},1
 Style: Hook,{f},74,&H00000000,&H00000000,&H0000D7FF,&H0000D7FF,0,0,0,0,100,100,0,0,3,24,0,8,90,90,330,1
+Style: Callout,{f},116,&H0000D7FF,&H0000D7FF,&H00000000,&HA0000000,0,0,0,0,100,100,0,0,1,10,6,8,80,80,470,1
+Style: CTA,Montserrat Black,76,&H00FFFFFF,&H00FFFFFF,&H0046B400,&H0046B400,0,0,0,0,100,100,0,0,3,22,0,5,100,100,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
+    return bleeps
 
 
 def reframe_filter(info, cfg, zoom=False):
@@ -516,7 +709,7 @@ def pick_music(idx):
     return files[(idx - 1) % len(files)] if files else None
 
 
-def render_variant(src, info, pieces, ass_name, out_path, work, idx, progress, cfg):
+def render_variant(src, info, pieces, ass_name, out_path, work, idx, progress, cfg, bleeps=None):
     list_lines = []
     for i, (a, b) in enumerate(pieces):
         name = f"v{idx}_p{i:03d}.mkv"
@@ -543,7 +736,18 @@ def render_variant(src, info, pieces, ass_name, out_path, work, idx, progress, c
     if cfg.progress_bar:
         fc += (f"[s];color=c=0xFFD700:s={W}x14:r=30[bar];"
                f"[s][bar]overlay=x='-w+w*t/{total:.3f}':y=H-h:shortest=1")
-    fc += "[v];[0:a]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000"
+    fc += "[v];[0:a]aresample=48000"
+    beep = None
+    if bleeps and cfg.censor in ("beep", "mute"):
+        # глушим до loudnorm: после него время кадров звука сбивается
+        cond = "+".join(f"between(t,{a - 0.03:.3f},{b + 0.03:.3f})" for a, b in bleeps)
+        fc += f",volume=0:enable='{cond}'"
+        if cfg.censor == "beep":
+            beep = cond
+    fc += ",loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,aformat=channel_layouts=stereo"
+    if beep:
+        fc += ("[vo];sine=frequency=1000:sample_rate=48000,aformat=channel_layouts=stereo,volume=1.6,"
+               f"volume=0:enable='not({beep})'[bp];[vo][bp]amix=inputs=2:duration=first:normalize=0")
     music = pick_music(idx) if cfg.music else None
     if music:
         inputs += ["-stream_loop", "-1", "-i", str(music)]
@@ -590,6 +794,12 @@ def apply_style(cfg, style):
             c.progress_bar = bool(st["progress_bar"])
         if "music" in st:
             c.music = bool(st["music"])
+        if "callouts_on" in st:
+            c.callouts = bool(st["callouts_on"])
+        if "cta_card" in st:
+            c.cta_card = bool(st["cta_card"])
+        if str(st.get("censor", "")).lower() in ("beep", "mute", "off"):
+            c.censor = str(st["censor"]).lower()
     except (TypeError, ValueError):
         pass
     return c
@@ -604,6 +814,8 @@ def load_state(work):
     st = json.loads((work / "state.json").read_text(encoding="utf-8"))
     tr = json.loads((work / "transcript.json").read_text(encoding="utf-8"))
     phrases, words = build_phrases(tr)
+    cl = work / "cleanup.json"
+    apply_cleanup(phrases, words, json.loads(cl.read_text(encoding="utf-8")) if cl.exists() else None)
     return st, phrases, words
 
 
@@ -618,10 +830,11 @@ def render_one(work, st, phrases, words, v, cfg, say, parent=None):
         raise RuntimeError("В ролике не осталось ни одной фразы.")
     total = sum(b - a for a, b in pieces)
     ass_name = f"v{num}.ass"
-    make_ass(pieces, words, v["hook_text"], total, vcfg, work / ass_name,
-             (v.get("style") or {}).get("fix_words"), v.get("keywords"))
+    bleeps = make_ass(pieces, words, v["hook_text"], total, vcfg, work / ass_name,
+                      (v.get("style") or {}).get("fix_words"), v.get("keywords"),
+                      v.get("callouts"), v.get("cta_text", ""))
     out = work / f"{num}_{safe_name(v['name'])}.mp4"
-    render_variant(st["source"], info, pieces, ass_name, out, work, num, say, vcfg)
+    render_variant(st["source"], info, pieces, ass_name, out, work, num, say, vcfg, bleeps)
     rec = {**v, "num": num, "parent": parent, "path": str(out), "duration": round(total, 1)}
     st["variants"].append(rec)
     save_state(work, st)
@@ -649,6 +862,14 @@ def process(video, workdir, cfg=None, context="", progress=None, transcript=None
     (work / "transcript.json").write_text(json.dumps(transcript, ensure_ascii=False, indent=1), encoding="utf-8")
     st = {"source": str(video), "info": info, "context": context or cfg.context, "variants": []}
     save_state(work, st)
+    if cfg.cleanup and not (work / "cleanup.json").exists():
+        say("Проверяю расшифровку: ошибки, мат, неразборчивое...")
+        try:
+            raw_phrases, _ = build_phrases(transcript)
+            cleanup = make_cleanup(raw_phrases, cfg, st["context"])
+            (work / "cleanup.json").write_text(json.dumps(cleanup, ensure_ascii=False, indent=1), encoding="utf-8")
+        except Exception as ex:  # не критично — едем дальше без корректуры
+            say(f"Корректура пропущена: {str(ex)[:120]}")
     st, phrases, words = load_state(work)
     return new_variants(work, st, phrases, words, cfg, st["context"], say, plan)
 
@@ -680,6 +901,8 @@ EDIT_PROMPT = """Ты — монтажёр коротких вертикальн
 - post_caption — подпись к публикации;
 - name — 2–4 слова о варианте;
 - keywords — слова, которые подсвечиваются цветом в субтитрах;
+- callouts — крупные надписи поверх видео: [{"phrase_id": id, "text": "до 3 слов"}] (фраза должна быть в sequence);
+- cta_text — призыв на экране в конце (до 6 слов, пусто — без призыва);
 - style — стиль: subtitles (true/false — субтитры вкл/выкл), uppercase (true/false — заглавные),
   words_per_caption (1–5 слов в строке), hook_seconds (1–8 — сколько секунд висит хук),
   remove_pauses (true/false — вырезать паузы),
@@ -687,13 +910,15 @@ EDIT_PROMPT = """Ты — монтажёр коротких вертикальн
   "clean" — спокойный, обычные буквы), position ("bottom" — внизу, "center" — по центру),
   zoom_cuts (true/false — приближение на склейках), progress_bar (true/false — полоска прогресса внизу),
   music (true/false — фоновая музыка из папки music),
+  callouts_on (true/false — крупные надписи-инфографика), cta_card (true/false — призыв в конце),
+  censor ("beep" — запикать мат, "mute" — заглушить, "off" — оставить),
   fix_words — исправления слов в субтитрах: {"как распозналось": "как правильно"} (по одному слову).
 
 Меняй только то, о чём просят; всё остальное оставь как было.
 Если просьбу выполнить нельзя (музыка, эффекты, перекрасить видео, обрезать часть фразы) — сделай что можешь и честно напиши об этом в comment.
 
 Ответ — только JSON:
-{"name":"...","hook_text":"...","sequence":[...],"post_caption":"...","keywords":[...],"style":{...},"comment":"коротко, что изменил"}"""
+{"name":"...","hook_text":"...","sequence":[...],"post_caption":"...","keywords":[...],"callouts":[...],"cta_text":"...","style":{...},"comment":"коротко, что изменил"}"""
 
 
 def edit_variant(workdir, index, instruction, cfg=None, progress=None):
@@ -712,6 +937,8 @@ def edit_variant(workdir, index, instruction, cfg=None, progress=None):
             f"sequence (по порядку):\n{cur_lines}\n"
             f"post_caption: {cur['caption']}\n"
             f"keywords: {json.dumps(cur.get('keywords') or [], ensure_ascii=False)}\n"
+            f"callouts: {json.dumps(cur.get('callouts') or [], ensure_ascii=False)}\n"
+            f"cta_text: {cur.get('cta_text', '')}\n"
             f"style: {json.dumps(cur.get('style') or {}, ensure_ascii=False)}\n\n"
             f"Просьба автора: {instruction}")
     say("Разбираю правку...")
@@ -728,6 +955,7 @@ def edit_variant(workdir, index, instruction, cfg=None, progress=None):
         style.update(new_style)
         if fixes:
             style["fix_words"] = fixes
+            add_to_dictionary(fixes)  # запоминаем исправление для будущих видео
     v = {
         "name": str(res.get("name") or cur["name"])[:60],
         "hook_type": cur.get("hook_type", ""),
@@ -738,6 +966,8 @@ def edit_variant(workdir, index, instruction, cfg=None, progress=None):
         "keywords": clean_keywords(res["keywords"]) if "keywords" in res else cur.get("keywords", []),
         "score": cur.get("score"),
         "why": cur.get("why", ""),
+        "callouts": clean_callouts(res["callouts"], ids) if "callouts" in res else cur.get("callouts", []),
+        "cta_text": str(res["cta_text"]).strip()[:60] if "cta_text" in res else cur.get("cta_text", ""),
         "comment": str(res.get("comment") or "").strip()[:400],
     }
     return render_one(work, st, phrases, words, v, cfg, say, parent=cur["num"])

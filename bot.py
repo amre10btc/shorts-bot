@@ -52,12 +52,15 @@ HELP = """Привет! Пришли мне видео (лучше файлом,
 • «в субтитрах исправь Астона на Астана»
 • «стиль fun» / «стиль clean» / «субтитры по центру»
 • «добавь полоску прогресса» / «без приближений» / «без музыки»
+• «добавь надпись 200 СЕМЕЙ, когда говорю про семьи» / «убери призыв в конце»
+• «не запикивай мат» / «мат просто заглушить»
 Каждая правка — новый ролик, старый остаётся.
 
 🔁 ЕЩЁ ВАРИАНТЫ: ответь на своё исходное видео, например «сделай ещё 3 варианта, посмешнее».
 
 Видео и правки хранятся {days} дн.
-Команды: /id — твой Telegram id, /version — версия, /update — обновить бота."""
+Команды: /id — твой Telegram id, /version — версия, /update — обновить бота,
+/dict — словарь исправлений (например: /dict Астона = Астана)."""
 
 client = TelegramClient(str(BASE / "bot_session"), int(API_ID), API_HASH)
 lock = asyncio.Lock()
@@ -158,6 +161,22 @@ async def on_id(e):
 
 
 RESTART_NOTE = JOBS / "restart_note.json"
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/dict"))
+async def on_dict(e):
+    """/dict — показать словарь; /dict Астона = Астана — добавить исправление."""
+    if not allowed(e.sender_id):
+        return
+    arg = (e.raw_text or "")[5:].strip()
+    if "=" in arg:
+        a, b = arg.split("=", 1)
+        clipper.add_to_dictionary({a.strip(): b.strip()})
+        await e.reply(f"Запомнил: «{a.strip()}» → «{b.strip()}». Будет исправляться во всех новых видео.")
+        return
+    d = clipper.load_dictionary()
+    text = "\n".join(f"{k} → {v}" for k, v in d.items()) or "пока пусто"
+    await e.reply("Словарь исправлений:\n" + text + "\n\nДобавить: /dict как распозналось = как правильно")
 
 
 @client.on(events.NewMessage(incoming=True, pattern=r"^/version"))
