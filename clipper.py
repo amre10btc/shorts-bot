@@ -55,11 +55,17 @@ class Cfg:
         self.llm_fallback = env("LLM_FALLBACK_MODEL", "openai/gpt-oss-20b")
         self.whisper_model = env("WHISPER_MODEL", "whisper-large-v3")
         self.whisper_prompt = env("WHISPER_PROMPT")
-        self.font = env("FONT", "Arial")
-        self.upper = env("SUB_UPPERCASE", "1") == "1"
+        self.font = env("FONT")  # пусто = шрифт из стиля
+        self.preset = env("CAPTION_STYLE", "hormozi").lower()
+        self.position = env("SUB_POSITION", "bottom").lower()
+        self.zoom_cuts = env("ZOOM_CUTS", "1") == "1"
+        self.progress_bar = env("PROGRESS_BAR", "0") == "1"
+        self.music = env("MUSIC", "1") == "1"
+        self.music_volume = float(env("MUSIC_VOLUME", "0.12") or 0.12)
+        self.upper = None            # None = как в стиле
+        self.words_per_caption = None
         self.hook_seconds = float(env("HOOK_SECONDS", "3") or 3)
         self.reframe = env("REFRAME", "blur").lower()
-        self.words_per_caption = max(1, int(env("WORDS_PER_CAPTION", "3") or 3))
         self.remove_pauses = env("REMOVE_PAUSES", "1") == "1"
         self.context = env("DEFAULT_CONTEXT")
         self.subtitles = True
@@ -225,9 +231,11 @@ SYSTEM_PROMPT = """Ты — сильный монтажёр коротких в�
 6. hook_text — текст на экране первые секунды: до 7 слов, на языке видео, без эмодзи и хэштегов. Он должен цеплять и не повторять дословно первую фразу.
 7. post_caption — подпись к публикации: 1–3 коротких предложения и 3–5 хэштегов. Если автор дал CTA или кодовое слово — используй его.
 8. name — 2–4 слова, чем этот вариант отличается.
+9. keywords — 3–6 ключевых слов из речи (как они звучат в расшифровке): продукт, выгода, цифры. Они будут подсвечены цветом в субтитрах.
+10. score — оценка вирусного потенциала от 1 до 10, why — одна короткая фраза, почему такая оценка.
 
 Ответ — только JSON без пояснений:
-{{"variants":[{{"name":"...","hook_type":"quote","hook_text":"...","hook_segments":[12],"body_segments":[0,1,2,5],"post_caption":"..."}}]}}"""
+{{"variants":[{{"name":"...","hook_type":"quote","hook_text":"...","hook_segments":[12],"body_segments":[0,1,2,5],"post_caption":"...","keywords":["..."],"score":8,"why":"..."}}]}}"""
 
 
 def parse_json(text):
@@ -275,6 +283,19 @@ def to_ids(xs, ids):
     return out
 
 
+def clean_keywords(xs):
+    if isinstance(xs, str):
+        xs = re.split(r"[,;]", xs)
+    return [str(x).strip()[:30] for x in (xs or []) if str(x).strip()][:8]
+
+
+def clean_score(x):
+    try:
+        return max(1, min(10, int(round(float(x)))))
+    except (TypeError, ValueError):
+        return None
+
+
 def clean_plan(plan, phrases, cfg):
     ids = {p["id"] for p in phrases}
 
@@ -290,6 +311,9 @@ def clean_plan(plan, phrases, cfg):
             "hook_text": str(v.get("hook_text") or "").strip()[:80],
             "caption": str(v.get("post_caption") or "").strip(),
             "sequence": hook + body,
+            "keywords": clean_keywords(v.get("keywords")),
+            "score": clean_score(v.get("score")),
+            "why": str(v.get("why") or "").strip()[:150],
         })
     if not result:
         result = [{"name": "полная версия", "hook_type": "", "hook_text": "", "caption": "",
@@ -351,8 +375,43 @@ def wrap(text, width=16):
     return "\\N".join(ass_escape(x) for x in lines)
 
 
-def make_ass(pieces, words, hook_text, total, cfg, path, fixes=None):
+# Стили субтитров. Шрифты лежат в папке fonts (поддерживают казахские буквы).
+# Цвета в формате ASS: &HBBGGRR&
+PRESETS = {
+    "hormozi": {"font": "Montserrat Black", "size": 84, "words": 3, "upper": True,
+                "color": "&HFFFFFF&", "active": "&H00D7FF&", "key": "&H5AFF3C&",
+                "outline": 8, "shadow": 3, "pop": 112},
+    "fun": {"font": "Rubik Black", "size": 92, "words": 2, "upper": True,
+            "color": "&HFFFFFF&", "active": "&H5AFF3C&", "key": "&H00D7FF&",
+            "outline": 10, "shadow": 5, "pop": 122},
+    "clean": {"font": "Montserrat ExtraBold", "size": 70, "words": 4, "upper": False,
+              "color": "&HC8C8C8&", "active": "&HFFFFFF&", "key": "&H00D7FF&",
+              "outline": 4, "shadow": 2, "pop": 105},
+}
+MONEY_WORDS = {"тенге", "тг", "₸", "%", "процентов", "процента", "рублей", "долларов", "млн", "тыс"}
+
+
+def look_for(cfg):
+    look = dict(PRESETS.get(cfg.preset) or PRESETS["hormozi"])
+    if cfg.font and cfg.font.lower() != "arial":
+        look["font"] = cfg.font
+    if cfg.upper is not None:
+        look["upper"] = cfg.upper
+    if cfg.words_per_caption:
+        look["words"] = cfg.words_per_caption
+    return look
+
+
+def _stem(w):
+    w = w.lower().strip(" ,.;:!?—-«»\"'")
+    return w[:max(4, len(w) - 2)] if len(w) > 4 else w
+
+
+def make_ass(pieces, words, hook_text, total, cfg, path, fixes=None, keywords=None):
+    look = look_for(cfg)
     fixes = {str(k).lower().strip(): str(v) for k, v in (fixes or {}).items() if str(k).strip()}
+    key_stems = {_stem(k) for kw in (keywords or []) for k in str(kw).split() if len(k) > 2}
+
     # слова исходника -> время в новом ролике
     out_words, t0 = [], 0.0
     for a, b in pieces:
@@ -364,14 +423,18 @@ def make_ass(pieces, words, hook_text, total, cfg, path, fixes=None):
                 txt = w["w"].strip(" ,.;:—-«»\"")
                 txt = fixes.get(txt.lower(), txt)
                 if txt:
-                    out_words.append({"w": txt.upper() if cfg.upper else txt, "s": s, "e": max(e, s + 0.05),
+                    low = txt.lower()
+                    is_key = bool(re.search(r"\d", txt)) or low in MONEY_WORDS or _stem(txt) in key_stems
+                    out_words.append({"w": txt.upper() if look["upper"] else txt, "s": s,
+                                      "e": max(e, s + 0.05), "key": is_key,
                                       "end": bool(re.search(r"[.!?…]$", w["w"].strip()))})
         t0 += b - a
 
     chunks, cur = [], []
+    max_chars = 15 if look["size"] >= 80 else 20
     for w in out_words:
-        if cur and (len(cur) >= cfg.words_per_caption
-                    or sum(len(x["w"]) + 1 for x in cur) + len(w["w"]) > 15
+        if cur and (len(cur) >= look["words"]
+                    or sum(len(x["w"]) + 1 for x in cur) + len(w["w"]) > max_chars
                     or w["s"] - cur[-1]["e"] > 0.3
                     or cur[-1]["end"]):
             chunks.append(cur)
@@ -379,10 +442,10 @@ def make_ass(pieces, words, hook_text, total, cfg, path, fixes=None):
         cur.append(w)
     if cur:
         chunks.append(cur)
-
-    events = []
     if not cfg.subtitles:
         chunks = []
+
+    events, pop = [], look["pop"]
     for ci, ch in enumerate(chunks):
         end = ch[-1]["e"]
         if ci + 1 < len(chunks) and chunks[ci + 1][0]["s"] - end < 0.35:
@@ -395,15 +458,24 @@ def make_ass(pieces, words, hook_text, total, cfg, path, fixes=None):
             parts = []
             for j, x in enumerate(ch):
                 t = ass_escape(x["w"])
-                parts.append("{\\c&H00D7FF&}" + t + "{\\c&HFFFFFF&}" if j == k else t)
-            events.append(f"Dialogue: 0,{ass_time(s)},{ass_time(e)},Sub,,0,0,0,,{' '.join(parts)}")
+                if j == k:   # слово, которое звучит сейчас: цвет + увеличение
+                    col = look["key"] if x["key"] else look["active"]
+                    parts.append(f"{{\\c{col}\\fscx{pop}\\fscy{pop}}}{t}{{\\c{look['color']}\\fscx100\\fscy100}}")
+                elif x["key"]:
+                    parts.append(f"{{\\c{look['key']}}}{t}{{\\c{look['color']}}}")
+                else:
+                    parts.append(t)
+            intro = "{\\fscx80\\fscy80\\t(0,90,\\fscx100\\fscy100)}" if k == 0 else ""
+            events.append(f"Dialogue: 0,{ass_time(s)},{ass_time(e)},Sub,,0,0,0,,{intro}{' '.join(parts)}")
 
     if hook_text:
         hook_end = min(cfg.hook_seconds, total)
         events.append(f"Dialogue: 1,{ass_time(0)},{ass_time(hook_end)},Hook,,0,0,0,,"
-                      "{\\fad(120,200)}" + wrap(hook_text.upper() if cfg.upper else hook_text))
+                      "{\\fad(120,200)\\fscx85\\fscy85\\t(0,140,\\fscx100\\fscy100)}"
+                      + wrap(hook_text.upper() if look["upper"] else hook_text))
 
-    f = cfg.font
+    align, margin = (5, 0) if cfg.position == "center" else (2, 560)
+    f, color = look["font"], look["color"].replace("&H", "&H00")
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {W}
@@ -413,8 +485,8 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Sub,{f},80,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,7,3,2,70,70,560,1
-Style: Hook,{f},78,&H00000000,&H00000000,&H0000D7FF,&H0000D7FF,-1,0,0,0,100,100,0,0,3,24,0,8,90,90,330,1
+Style: Sub,{f},{look['size']},{color},{color},&H00000000,&H90000000,0,0,0,0,100,100,0,0,1,{look['outline']},{look['shadow']},{align},70,70,{margin},1
+Style: Hook,{f},74,&H00000000,&H00000000,&H0000D7FF,&H0000D7FF,0,0,0,0,100,100,0,0,3,24,0,8,90,90,330,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -422,7 +494,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
 
 
-def reframe_filter(info, cfg):
+def reframe_filter(info, cfg, zoom=False):
     ratio = info["w"] / info["h"]
     fill = f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}"
     if ratio <= 0.6 or cfg.reframe == "crop":
@@ -431,16 +503,26 @@ def reframe_filter(info, cfg):
         chain = (f"[0:v]split=2[m][b];[b]scale=270:480:force_original_aspect_ratio=increase,"
                  f"crop=270:480,boxblur=8:2,scale={W}:{H}[bg];[m]scale={W}:-2[fg];"
                  f"[bg][fg]overlay=(W-w)/2:(H-h)/2")
+    if zoom:  # приближение на каждой второй склейке — так джамп-каты выглядят задуманными
+        zw, zh = round(W * 1.1 / 2) * 2, round(H * 1.1 / 2) * 2
+        chain += f",scale={zw}:{zh},crop={W}:{H}:{(zw - W) // 2}:{int((zh - H) * 0.35)}"
     return chain + ",fps=30,setsar=1,format=yuv420p[v]"
 
 
+def pick_music(idx):
+    folder = BASE / "music"
+    files = sorted(p for p in folder.glob("*") if p.suffix.lower() in (".mp3", ".m4a", ".wav", ".aac", ".ogg")) \
+        if folder.exists() else []
+    return files[(idx - 1) % len(files)] if files else None
+
+
 def render_variant(src, info, pieces, ass_name, out_path, work, idx, progress, cfg):
-    vf = reframe_filter(info, cfg)
     list_lines = []
     for i, (a, b) in enumerate(pieces):
         name = f"v{idx}_p{i:03d}.mkv"
         frames = max(1, round((b - a) * 30))
         d = frames / 30  # длина ровно в кадрах, чтобы звук не уезжал
+        vf = reframe_filter(info, cfg, zoom=cfg.zoom_cuts and i % 2 == 1)
         run(["ffmpeg", "-y", "-ss", f"{a:.3f}", "-t", f"{d + 0.2:.3f}", "-i", src,
              "-filter_complex", vf, "-map", "[v]", "-map", "0:a:0", "-frames:v", str(frames),
              "-af", f"aresample=48000,apad=whole_dur={d:.4f},atrim=end={d:.4f}",
@@ -450,15 +532,33 @@ def render_variant(src, info, pieces, ass_name, out_path, work, idx, progress, c
         if progress and i % 8 == 0:
             progress(f"Ролик {idx}: монтаж {i * 100 // len(pieces)}%")
     (work / f"v{idx}_list.txt").write_text("\n".join(list_lines) + "\n", encoding="utf-8")
-    run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", f"v{idx}_list.txt",
-         "-vf", f"subtitles={ass_name}",
-         "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
+
+    fonts = work / "fonts"
+    if not fonts.exists() and (BASE / "fonts").exists():
+        shutil.copytree(BASE / "fonts", fonts)
+    total = sum(b - a for a, b in pieces)
+
+    inputs = ["-f", "concat", "-safe", "0", "-i", f"v{idx}_list.txt"]
+    fc = f"[0:v]subtitles={ass_name}:fontsdir=fonts"
+    if cfg.progress_bar:
+        fc += (f"[s];color=c=0xFFD700:s={W}x14:r=30[bar];"
+               f"[s][bar]overlay=x='-w+w*t/{total:.3f}':y=H-h:shortest=1")
+    fc += "[v];[0:a]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000"
+    music = pick_music(idx) if cfg.music else None
+    if music:
+        inputs += ["-stream_loop", "-1", "-i", str(music)]
+        fc += (f",asplit=2[voice][sc];[1:a]aresample=48000,aformat=channel_layouts=stereo,"
+               f"volume={cfg.music_volume:.3f}[m];"
+               "[m][sc]sidechaincompress=threshold=0.02:ratio=10:attack=15:release=350[md];"
+               "[voice][md]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]")
+    else:
+        fc += "[a]"
+    run(["ffmpeg", "-y", *inputs, "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
          "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-         "-c:a", "aac", "-b:a", "160k", "-ar", "48000",
+         "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-t", f"{total:.3f}",
          "-movflags", "+faststart", out_path.name], cwd=work)
     for i in range(len(pieces)):
         (work / f"v{idx}_p{i:03d}.mkv").unlink(missing_ok=True)
-
 
 
 def safe_name(s):
@@ -480,6 +580,16 @@ def apply_style(cfg, style):
             c.hook_seconds = max(0.5, min(10.0, float(st["hook_seconds"])))
         if "remove_pauses" in st:
             c.remove_pauses = bool(st["remove_pauses"])
+        if str(st.get("preset", "")).lower() in PRESETS:
+            c.preset = str(st["preset"]).lower()
+        if str(st.get("position", "")).lower() in ("bottom", "center"):
+            c.position = str(st["position"]).lower()
+        if "zoom_cuts" in st:
+            c.zoom_cuts = bool(st["zoom_cuts"])
+        if "progress_bar" in st:
+            c.progress_bar = bool(st["progress_bar"])
+        if "music" in st:
+            c.music = bool(st["music"])
     except (TypeError, ValueError):
         pass
     return c
@@ -509,7 +619,7 @@ def render_one(work, st, phrases, words, v, cfg, say, parent=None):
     total = sum(b - a for a, b in pieces)
     ass_name = f"v{num}.ass"
     make_ass(pieces, words, v["hook_text"], total, vcfg, work / ass_name,
-             (v.get("style") or {}).get("fix_words"))
+             (v.get("style") or {}).get("fix_words"), v.get("keywords"))
     out = work / f"{num}_{safe_name(v['name'])}.mp4"
     render_variant(st["source"], info, pieces, ass_name, out, work, num, say, vcfg)
     rec = {**v, "num": num, "parent": parent, "path": str(out), "duration": round(total, 1)}
@@ -569,16 +679,21 @@ EDIT_PROMPT = """Ты — монтажёр коротких вертикальн
 - hook_text — текст на экране в начале (до 7 слов; пустая строка — без текста);
 - post_caption — подпись к публикации;
 - name — 2–4 слова о варианте;
+- keywords — слова, которые подсвечиваются цветом в субтитрах;
 - style — стиль: subtitles (true/false — субтитры вкл/выкл), uppercase (true/false — заглавные),
   words_per_caption (1–5 слов в строке), hook_seconds (1–8 — сколько секунд висит хук),
   remove_pauses (true/false — вырезать паузы),
+  preset ("hormozi" — жирный белый с жёлтой подсветкой, "fun" — круглый шрифт, по 2 слова, зелёная подсветка,
+  "clean" — спокойный, обычные буквы), position ("bottom" — внизу, "center" — по центру),
+  zoom_cuts (true/false — приближение на склейках), progress_bar (true/false — полоска прогресса внизу),
+  music (true/false — фоновая музыка из папки music),
   fix_words — исправления слов в субтитрах: {"как распозналось": "как правильно"} (по одному слову).
 
 Меняй только то, о чём просят; всё остальное оставь как было.
 Если просьбу выполнить нельзя (музыка, эффекты, перекрасить видео, обрезать часть фразы) — сделай что можешь и честно напиши об этом в comment.
 
 Ответ — только JSON:
-{"name":"...","hook_text":"...","sequence":[...],"post_caption":"...","style":{...},"comment":"коротко, что изменил"}"""
+{"name":"...","hook_text":"...","sequence":[...],"post_caption":"...","keywords":[...],"style":{...},"comment":"коротко, что изменил"}"""
 
 
 def edit_variant(workdir, index, instruction, cfg=None, progress=None):
@@ -596,6 +711,7 @@ def edit_variant(workdir, index, instruction, cfg=None, progress=None):
             f"hook_text: {cur['hook_text']}\n"
             f"sequence (по порядку):\n{cur_lines}\n"
             f"post_caption: {cur['caption']}\n"
+            f"keywords: {json.dumps(cur.get('keywords') or [], ensure_ascii=False)}\n"
             f"style: {json.dumps(cur.get('style') or {}, ensure_ascii=False)}\n\n"
             f"Просьба автора: {instruction}")
     say("Разбираю правку...")
@@ -619,6 +735,9 @@ def edit_variant(workdir, index, instruction, cfg=None, progress=None):
         "caption": str(res.get("post_caption") or cur["caption"]).strip(),
         "sequence": seq,
         "style": style,
+        "keywords": clean_keywords(res["keywords"]) if "keywords" in res else cur.get("keywords", []),
+        "score": cur.get("score"),
+        "why": cur.get("why", ""),
         "comment": str(res.get("comment") or "").strip()[:400],
     }
     return render_one(work, st, phrases, words, v, cfg, say, parent=cur["num"])
