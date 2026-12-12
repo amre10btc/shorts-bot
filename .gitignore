@@ -9,3 +9,6 @@ music/
 dictionary.txt
 profiles.txt
 prefs.json
+templates.json
+broll/
+broll_cache/

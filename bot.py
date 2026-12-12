@@ -62,6 +62,13 @@ HELP = """Привет! Пришли мне видео (лучше файлом,
 «всегда хук тем же стилем, что субтитры», «запомни: ролики не длиннее 30 секунд».
 /style — что запомнено, /style сброс — забыть.
 📝 /text — ответь этой командой на ролик, пришлю расшифровку с временем.
+
+🎨 ШАБЛОН ПО ПРИМЕРУ: пришли чужой ролик, который нравится, с подписью «шаблон» (можно с именем:
+«шаблон Хормози»). Разберу стиль субтитров, хуков и темпа — и следующие ролики сделаю так же.
+/templates — список шаблонов.
+
+🎬 ПЕРЕБИВКИ (B-roll): бот сам вставляет видео по теме с Pexels (нужен бесплатный ключ PEXELS_API_KEY)
+и твои ролики из папки broll. Правки: «добавь перебивку с микрозеленью на фразу про урожай», «без перебивок».
 Каждая правка — новый ролик, старый остаётся.
 
 🔁 ЕЩЁ ВАРИАНТЫ: ответь на своё исходное видео, например «сделай ещё 3 варианта, посмешнее».
@@ -153,6 +160,8 @@ async def send_clip(e, job, rec, extra=""):
         cap += extra + "\n"
     if rec.get("report"):
         cap += rec["report"] + "\n"
+    if rec.get("credits"):
+        cap += rec["credits"] + "\n"
     cap += f"Хук: {rec['hook_text'] or '—'}\n\n{rec['caption']}"
     msg = await client.send_file(e.chat_id, rec["path"], caption=cap[:1000],
                                  supports_streaming=True, reply_to=e.id)
@@ -171,6 +180,51 @@ async def on_id(e):
 
 
 RESTART_NOTE = JOBS / "restart_note.json"
+TEMPLATE_WORDS = re.compile(r"^(шаблон|пример|референс|стиль как)", re.I)
+
+
+async def on_template_video(e, name):
+    st = Status(await e.reply("Пример получен. Разберу его стиль..."))
+    async with lock:
+        job = JOBS / f"tpl_{time.strftime('%Y%m%d_%H%M%S')}_{e.id}"
+        job.mkdir(parents=True, exist_ok=True)
+        try:
+            src = await e.message.download_media(file=str(job))
+            tname, data = await asyncio.to_thread(clipper.analyze_reference, src, job, name,
+                                                  clipper.Cfg(), st.from_thread)
+            lines = [f"• {k}: {v}" for k, v in data["style"].items()] + [f"• {n}" for n in data["notes"]]
+            await e.reply(f"🎨 Шаблон «{tname}» сохранён и включён для следующих роликов.\n\n"
+                          f"{data['summary']}\n\n" + "\n".join(lines) +
+                          "\n\nВсе шаблоны: /templates. Вернуть обычный стиль: /style сброс")
+            await st.set("✅ Готово.", force=True)
+        except Exception as ex:
+            traceback.print_exc()
+            await e.reply("❌ Ошибка:\n" + str(ex)[-900:])
+        finally:
+            shutil.rmtree(job, ignore_errors=True)
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/templates"))
+async def on_templates(e):
+    """/templates — список; /templates имя — включить шаблон."""
+    if not allowed(e.sender_id):
+        return
+    arg = (e.raw_text or "")[10:].strip()
+    t = clipper.load_templates()
+    if arg:
+        name = next((k for k in t if k.lower() == arg.lower()), None) or \
+               next((k for k in t if arg.lower() in k.lower()), None)
+        if name and clipper.apply_template(name):
+            await e.reply(f"🎨 Включил шаблон «{name}».")
+        else:
+            await e.reply("Не нашёл такой шаблон. Список: /templates")
+        return
+    cur = clipper.load_prefs().get("template", "")
+    if not t:
+        await e.reply("Шаблонов пока нет. Пришли чужой ролик с подписью «шаблон» — разберу его стиль.")
+        return
+    await e.reply("Шаблоны:\n" + "\n".join(f"{'✅' if k == cur else '•'} {k} — {v.get('summary', '')[:80]}"
+                                              for k, v in t.items()) + "\n\nВключить: /templates имя")
 PREF_WORDS = re.compile(r"^(всегда|везде|запомни|по умолчанию|в следующий раз|больше не|никогда|теперь всегда)", re.I)
 
 
@@ -275,6 +329,10 @@ async def on_video(e):
         await e.reply(f"Нет доступа. Твой id: {e.sender_id}")
         return
     context = (e.message.message or "").strip()
+    m_tpl = TEMPLATE_WORDS.match(context)
+    if m_tpl:  # чужой ролик как пример стиля
+        await on_template_video(e, context[m_tpl.end():].strip(" :—-"))
+        return
     st = Status(await e.reply("Видео получено. " + ("Жду, пока закончится предыдущее..." if lock.locked() else "Скачиваю...")))
 
     async with lock:

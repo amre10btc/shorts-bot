@@ -19,7 +19,7 @@ import requests
 
 BASE = Path(__file__).resolve().parent
 VERSION_FILE = BASE / "VERSION"
-PROTECTED = {"settings.env", "VERSION", "jobs", "output", "music", "dictionary.txt", "profiles.txt", "prefs.json", "bot_session.session",
+PROTECTED = {"settings.env", "VERSION", "jobs", "output", "music", "dictionary.txt", "profiles.txt", "prefs.json", "templates.json", "broll", "broll_cache", "bot_session.session",
              "bot_session.session-journal", "__pycache__"}
 
 

@@ -74,6 +74,13 @@ class Cfg:
         self.emojis = env("EMOJIS", "1") == "1"
         self.sfx = env("SFX", "1") == "1"
         self.max_gap = MAX_GAP
+        self.broll = env("BROLL", "1") == "1"
+        self.broll_max = max(0, min(6, int(env("BROLL_MAX", "3") or 3)))
+        self.pexels_key = env("PEXELS_API_KEY")
+        self.vision_model = env("VISION_MODEL", "qwen/qwen3.8-27b")
+        self.highlight_color = ""   # свои цвета (из шаблона), пусто = как в стиле
+        self.text_color = ""
+        self.caption_size = 0
         self.upper = None            # None = как в стиле
         self.words_per_caption = None
         self.hook_seconds = float(env("HOOK_SECONDS", "3") or 3)
@@ -229,9 +236,10 @@ def load_prefs():
     """Запомненные предпочтения автора: стиль по умолчанию и пожелания словами."""
     try:
         d = json.loads(PREFS_FILE.read_text(encoding="utf-8"))
-        return {"style": dict(d.get("style") or {}), "notes": list(d.get("notes") or [])}
+        return {"style": dict(d.get("style") or {}), "notes": list(d.get("notes") or []),
+                "template": d.get("template", "")}
     except Exception:
-        return {"style": {}, "notes": []}
+        return {"style": {}, "notes": [], "template": ""}
 
 
 def save_prefs(p):
@@ -520,10 +528,16 @@ SYSTEM_PROMPT = """Ты — сильный монтажёр коротких в�
 12. cta_text — короткий призыв на экране в конце (до 6 слов), например «Пиши ЗЕЛЕНЬ в директ». Пусто, если призыва нет.
 13. emojis — 0–3 эмодзи, которые всплывают над субтитрами в важный момент: {{"phrase_id": 5, "emoji": "🔥"}}.
     Только из списка: {emoji_list}. Не на каждой фразе — только где усиливает смысл.
+14. broll — 0–3 перебивки: на 1–2,5 секунды вместо лица показываем видео по теме, голос продолжает звучать.
+    {{"phrase_id": 8, "query": "fresh microgreens close up", "file": ""}}. query — поиск стокового видео НА АНГЛИЙСКОМ,
+    2–4 слова, конкретно и визуально. Если подходит свой ролик автора из списка — укажи его имя в file.
+    Ставь там, где автор говорит о том, что можно показать (продукт, процесс, результат, место). Не на первой фразе,
+    не на эмоциональных моментах, где важно лицо.
+{own_broll}
 Фразы с пометкой [неразборчиво] лучше не использовать.
 
 Ответ — только JSON без пояснений:
-{{"variants":[{{"name":"...","hook_type":"quote","hook_text":"...","hook_segments":[12],"body_segments":[0,1,2,5],"post_caption":"...","keywords":["..."],"score":8,"why":"...","callouts":[{{"phrase_id":5,"text":"..."}}],"cta_text":"...","emojis":[{{"phrase_id":7,"emoji":"🔥"}}]}}]}}"""
+{{"variants":[{{"name":"...","hook_type":"quote","hook_text":"...","hook_segments":[12],"body_segments":[0,1,2,5],"post_caption":"...","keywords":["..."],"score":8,"why":"...","callouts":[{{"phrase_id":5,"text":"..."}}],"cta_text":"...","emojis":[{{"phrase_id":7,"emoji":"🔥"}}],"broll":[{{"phrase_id":8,"query":"...","file":""}}]}}]}}"""
 
 
 def parse_json(text):
@@ -540,7 +554,10 @@ def make_plan(phrases, duration, cfg, context):
             f"{profiles_text()}{prefs_text()}"
             f"Длительность исходника: {duration:.0f} сек\n"
             f"Нужно роликов: {cfg.variants}\n\nРасшифровка:\n{lines}")
-    messages = [{"role": "system", "content": SYSTEM_PROMPT.format(n=cfg.variants, emoji_list=" ".join(EMOJI_LIST))},
+    own = own_broll()
+    own_txt = ("    Свои ролики автора: " + ", ".join(own[:60])) if own else "    Своих роликов у автора пока нет."
+    messages = [{"role": "system", "content": SYSTEM_PROMPT.format(
+        n=cfg.variants, emoji_list=" ".join(EMOJI_LIST), own_broll=own_txt)},
                 {"role": "user", "content": user}]
     return llm_json(messages, cfg)
 
@@ -651,6 +668,7 @@ def clean_plan(plan, phrases, cfg):
             "callouts": clean_callouts(v.get("callouts"), ids),
             "cta_text": str(v.get("cta_text") or "").strip()[:60],
             "emojis": clean_emojis(v.get("emojis"), ids),
+            "broll": clean_broll(v.get("broll"), ids),
         })
     if not result:
         result = [{"name": "полная версия", "hook_type": "", "hook_text": "", "caption": "",
@@ -737,7 +755,21 @@ def look_for(cfg):
         look["upper"] = cfg.upper
     if cfg.words_per_caption:
         look["words"] = cfg.words_per_caption
+    if cfg.highlight_color:
+        look["active"] = hex_to_ass(cfg.highlight_color) or look["active"]
+    if cfg.text_color:
+        look["color"] = hex_to_ass(cfg.text_color) or look["color"]
+    if cfg.caption_size:
+        look["size"] = cfg.caption_size
     return look
+
+
+def hex_to_ass(h):
+    """#RRGGBB -> &HBBGGRR&"""
+    h = str(h).strip().lstrip("#")
+    if not re.fullmatch(r"[0-9a-fA-F]{6}", h):
+        return None
+    return f"&H{h[4:6]}{h[2:4]}{h[0:2]}&".upper()
 
 
 def _stem(w):
@@ -746,7 +778,7 @@ def _stem(w):
 
 
 def make_ass(pieces, words, hook_text, total, cfg, path, fixes=None, keywords=None,
-             callouts=None, cta_text="", emojis=None):
+             callouts=None, cta_text="", emojis=None, broll=None):
     """Пишет файл субтитров. Возвращает отрезки [начало, конец] с матом — их запикиваем.
     Все времена — в ускоренном ролике (делим на cfg.speed)."""
     sp = cfg.speed
@@ -865,6 +897,24 @@ def make_ass(pieces, words, hook_text, total, cfg, path, fixes=None, keywords=No
             emoji_events.append([str(f), es / sp, ee / sp])
             sfx.append(["pop", es])
 
+    # перебивки (B-roll): вместо лица, пока звучит фраза
+    broll_events = []
+    if cfg.broll:
+        for br in broll or []:
+            ws = [x for x in out_words if x["pid"] == br["phrase_id"]]
+            if not ws:
+                continue
+            bs = max(ws[0]["s"], cfg.hook_seconds * sp if hook_on else 0.5)
+            be = min(ws[-1]["e"], bs + 2.5 * sp, total - 0.3)
+            if cta_start is not None:
+                be = min(be, cta_start - 0.1)
+            if broll_events and bs < broll_events[-1][2] * sp + 1.0:  # не подряд
+                continue
+            if be - bs < 0.8 * sp:
+                continue
+            broll_events.append([br["path"], bs / sp, be / sp])
+            sfx.append(["whoosh", max(0.0, bs - 0.12)])
+
     # призыв в конце
     if cta_start is not None:
         events.append(f"Dialogue: 3,{ass_time(cta_start)},{ass_time(total)},CTA,,0,0,0,,"
@@ -898,6 +948,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
     return {"bleeps": [[a / sp, b / sp] for a, b in bleeps],
             "emojis": emoji_events,
+            "broll": broll_events,
             "sfx": [[k, t / sp] for k, t in sfx] if cfg.sfx else []}
 
 
@@ -914,6 +965,101 @@ def reframe_filter(info, cfg, zoom=False):
         zw, zh = round(W * 1.1 / 2) * 2, round(H * 1.1 / 2) * 2
         chain += f",scale={zw}:{zh},crop={W}:{H}:{(zw - W) // 2}:{int((zh - H) * 0.35)}"
     return chain + ",fps=30,setsar=1,format=yuv420p[v]"
+
+
+# ---------------------------------------------------------------- B-roll
+BROLL_DIR = BASE / "broll"          # свои ролики: имя файла = что на нём («микрозелень_крупно.mp4»)
+BROLL_CACHE = BASE / "broll_cache"  # скачанные с Pexels
+VIDEO_EXT = (".mp4", ".mov", ".m4v", ".webm", ".mkv")
+
+
+def own_broll():
+    return sorted(p.name for p in BROLL_DIR.glob("*") if p.suffix.lower() in VIDEO_EXT) if BROLL_DIR.exists() else []
+
+
+def pexels_fetch(query, cfg):
+    """Ищет вертикальное видео на Pexels, скачивает в кэш. Возвращает (путь, автор) или (None, "")."""
+    if not cfg.pexels_key or not query:
+        return None, ""
+    BROLL_CACHE.mkdir(exist_ok=True)
+    key = re.sub(r"[^\w]+", "_", query.lower(), flags=re.U).strip("_")[:60]
+    cached = BROLL_CACHE / f"{key}.mp4"
+    meta = BROLL_CACHE / f"{key}.txt"
+    if cached.exists() and cached.stat().st_size > 10000:
+        return cached, meta.read_text(encoding="utf-8") if meta.exists() else ""
+    data = None
+    for url in ("https://api.pexels.com/videos/search", "https://api.pexels.com/v1/videos/search"):
+        try:
+            r = requests.get(url, headers={"Authorization": cfg.pexels_key}, timeout=30,
+                             params={"query": query, "orientation": "portrait", "per_page": 8, "size": "medium"})
+            if r.status_code == 200:
+                data = r.json()
+                break
+        except Exception:
+            continue
+    best, author = None, ""
+    for v in (data or {}).get("videos") or []:
+        if float(v.get("duration") or 0) < 2:
+            continue
+        files = [f for f in v.get("video_files") or [] if f.get("file_type") == "video/mp4" and f.get("link")]
+        files = [f for f in files if (f.get("height") or 0) >= (f.get("width") or 0)] or files
+        files.sort(key=lambda f: abs((f.get("height") or 0) - 1920))  # ближе к 1080x1920, без лишних 4K
+        if files:
+            best, author = files[0]["link"], (v.get("user") or {}).get("name", "")
+            break
+    if not best:
+        return None, ""
+    try:
+        with requests.get(best, stream=True, timeout=120) as r:
+            r.raise_for_status()
+            tmp = cached.with_suffix(".part")
+            with open(tmp, "wb") as f:
+                for chunk in r.iter_content(1 << 16):
+                    f.write(chunk)
+            os.replace(tmp, cached)
+        meta.write_text(author, encoding="utf-8")
+        return cached, author
+    except Exception:
+        return None, ""
+
+
+def resolve_broll(items, cfg, say=None):
+    """Пункты плана -> [{"phrase_id", "path"}] + список авторов для подписи."""
+    out, credits = [], []
+    own = {n.lower(): n for n in own_broll()}
+    for it in (items or [])[:cfg.broll_max]:
+        path = None
+        name = str(it.get("file") or "").strip()
+        if name and name.lower() in own:
+            path = BROLL_DIR / own[name.lower()]
+        elif it.get("query"):
+            if say:
+                say(f"Ищу перебивку: {it['query']}")
+            path, author = pexels_fetch(it["query"], cfg)
+            if path and author:
+                credits.append(author)
+        if path:
+            out.append({"phrase_id": it["phrase_id"], "path": str(path)})
+    return out, credits
+
+
+def clean_broll(xs, ids):
+    out = []
+    own = {n.lower() for n in own_broll()}
+    for c in xs or []:
+        if not isinstance(c, dict):
+            continue
+        try:
+            pid = int(c.get("phrase_id"))
+        except (TypeError, ValueError):
+            continue
+        q = str(c.get("query") or "").strip()[:60]
+        f = str(c.get("file") or "").strip()
+        if f.lower() not in own:
+            f = ""
+        if pid in ids and (q or f):
+            out.append({"phrase_id": pid, "query": q, "file": f})
+    return out[:6]
 
 
 def pick_music(idx):
@@ -948,6 +1094,7 @@ def render_variant(src, info, pieces, ass_name, out_path, work, idx, progress, c
 
     fx = fx or {}
     bleeps, emojis, sfx = fx.get("bleeps") or [], fx.get("emojis") or [], fx.get("sfx") or []
+    brolls = fx.get("broll") or []
     inputs = ["-f", "concat", "-safe", "0", "-i", f"v{idx}_list.txt"]
     n_in = 1
     music = pick_music(idx) if cfg.music else None
@@ -957,8 +1104,17 @@ def render_variant(src, info, pieces, ass_name, out_path, work, idx, progress, c
         music_in, n_in = n_in, n_in + 1
 
     # --- видео: скорость, субтитры, эмодзи, полоска прогресса
-    speed_v = f"setpts=PTS/{sp:.3f},fps=30," if sp > 1.001 else ""
-    fc = f"[0:v]{speed_v}subtitles={ass_name}:fontsdir=fonts[s0]"
+    speed_v = f"setpts=PTS/{sp:.3f},fps=30" if sp > 1.001 else "null"
+    fc = f"[0:v]{speed_v}[b0]"
+    last = "b0"
+    for j, (clip, a, b) in enumerate(brolls):  # перебивки — под субтитрами
+        inputs += ["-ss", "0", "-t", f"{b - a + 0.5:.3f}", "-i", clip]
+        fc += (f";[{n_in}:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps=30,"
+               f"scale={int(W * 1.06)}:{int(H * 1.06)},crop={W}:{H},"
+               f"setpts=PTS-STARTPTS+{a:.3f}/TB[br{j}];"
+               f"[{last}][br{j}]overlay=enable='between(t,{a:.3f},{b:.3f})':eof_action=pass[b{j + 1}]")
+        last, n_in = f"b{j + 1}", n_in + 1
+    fc += f";[{last}]subtitles={ass_name}:fontsdir=fonts[s0]"
     last = "s0"
     ey = (H // 2 - 330) if cfg.position == "center" else (H - 560 - 330)
     for j, (png, a, b) in enumerate(emojis):
@@ -1021,6 +1177,7 @@ def safe_name(s):
     return s[:40] or "variant"
 
 
+FONTS = ("Montserrat Black", "Montserrat ExtraBold", "Rubik Black", "Rubik ExtraBold")
 PACES = {"natural": (0.45, 1.0), "fast": (0.32, 1.1), "extra": (0.2, 1.2)}  # темп: пауза, ускорение
 
 
@@ -1061,6 +1218,16 @@ def apply_style(cfg, style):
             c.hook_style = str(st["hook_style"]).lower()
         if str(st.get("callout_style", "")).lower() in ("big", "captions"):
             c.callout_style = str(st["callout_style"]).lower()
+        if "broll_on" in st:
+            c.broll = bool(st["broll_on"])
+        if st.get("font") in FONTS:
+            c.font = st["font"]
+        if "highlight_color" in st:
+            c.highlight_color = str(st["highlight_color"] or "")
+        if "text_color" in st:
+            c.text_color = str(st["text_color"] or "")
+        if "caption_size" in st:
+            c.caption_size = max(50, min(120, int(st["caption_size"])))
         if "emojis_on" in st:
             c.emojis = bool(st["emojis_on"])
         if "sfx" in st:
@@ -1099,9 +1266,12 @@ def render_one(work, st, phrases, words, v, cfg, say, parent=None):
         raise RuntimeError("В ролике не осталось ни одной фразы.")
     total = sum(b - a for a, b in pieces)
     ass_name = f"v{num}.ass"
+    broll, credits = resolve_broll(v.get("broll"), vcfg, say) if vcfg.broll else ([], [])
     fx = make_ass(pieces, words, v["hook_text"], total, vcfg, work / ass_name,
                   (v.get("style") or {}).get("fix_words"), v.get("keywords"),
-                  v.get("callouts"), v.get("cta_text", ""), v.get("emojis"))
+                  v.get("callouts"), v.get("cta_text", ""), v.get("emojis"), broll)
+    if credits:
+        v = {**v, "credits": "B-roll: Pexels — " + ", ".join(dict.fromkeys(credits))}
     out = work / f"{num}_{safe_name(v['name'])}.mp4"
     render_variant(st["source"], info, pieces, ass_name, out, work, num, say, vcfg, fx)
     rec = {**v, "num": num, "parent": parent, "path": str(out), "duration": round(total / vcfg.speed, 1)}
@@ -1177,7 +1347,9 @@ STYLE_HELP = """style — оформление (указывай только т
   pace: "natural" | "fast" | "extra" — темп (насколько плотно режем паузы и ускоряем);
   speed: 1.0–1.3; remove_pauses: true/false; zoom_cuts: true/false; progress_bar: true/false;
   music: true/false; sfx: true/false (звуки «вжух»/«поп»); emojis_on: true/false; callouts_on: true/false;
-  cta_card: true/false; censor: "beep" | "mute" | "off";
+  cta_card: true/false; censor: "beep" | "mute" | "off"; broll_on: true/false (перебивки стоковым видео);
+  font: "Montserrat Black" | "Montserrat ExtraBold" | "Rubik Black" | "Rubik ExtraBold";
+  text_color / highlight_color: "#RRGGBB" — цвет субтитров и подсветки слова; caption_size: 50–120;
   fix_words: {"как распозналось": "как правильно"} — исправить слово в субтитрах."""
 
 EDIT_PROMPT = """Ты — опытный монтажёр коротких вертикальных видео и внимательный помощник автора.
@@ -1197,7 +1369,8 @@ EDIT_PROMPT = """Ты — опытный монтажёр коротких ве�
    {"op": "replace", "ids": [...]}                — задать весь порядок заново (только если просят пересобрать).
 4. Тексты меняй в "set": hook_text (до 7 слов, "" — без хука), post_caption, name, keywords (слова для подсветки),
    callouts ([{"phrase_id": id, "text": "до 3 слов"}] — крупные надписи), emojis ([{"phrase_id": id, "emoji": "🔥"}]),
-   cta_text (призыв в конце, "" — без призыва).
+   cta_text (призыв в конце, "" — без призыва),
+   broll ([{"phrase_id": id, "query": "english stock search", "file": "свой файл или пусто"}] — перебивки видео по теме).
 5. Оформление — в "style".
 6. Если автор говорит «всегда», «везде», «по умолчанию», «запомни», «в следующий раз» — поставь "remember": true:
    стиль сохранится для всех будущих роликов. Пожелания, которые не выражаются стилем
@@ -1284,6 +1457,8 @@ def edit_variant(workdir, index, instruction, cfg=None, progress=None):
             f"keywords: {json.dumps(cur.get('keywords') or [], ensure_ascii=False)}\n"
             f"callouts: {json.dumps(cur.get('callouts') or [], ensure_ascii=False)}\n"
             f"emojis: {json.dumps(cur.get('emojis') or [], ensure_ascii=False)}\n"
+            f"broll: {json.dumps(cur.get('broll') or [], ensure_ascii=False)}\n"
+            f"Свои ролики автора для перебивок: {', '.join(own_broll()[:60]) or 'нет'}\n"
             f"cta_text: {cur.get('cta_text', '')}\n"
             f"style: {json.dumps(cur.get('style') or {}, ensure_ascii=False)}\n\n"
             f"Просьба автора: {instruction}")
@@ -1325,6 +1500,7 @@ def edit_variant(workdir, index, instruction, cfg=None, progress=None):
         "why": cur.get("why", ""),
         "callouts": clean_callouts(sets["callouts"], ids) if "callouts" in sets else cur.get("callouts", []),
         "emojis": clean_emojis(sets["emojis"], ids) if "emojis" in sets else cur.get("emojis", []),
+        "broll": clean_broll(sets["broll"], ids) if "broll" in sets else cur.get("broll", []),
         "cta_text": str(sets["cta_text"]).strip()[:60] if "cta_text" in sets else cur.get("cta_text", ""),
         "comment": str(res.get("comment") or "").strip()[:400],
     }
@@ -1363,6 +1539,130 @@ def set_prefs_from_text(text, cfg=None):
         add_to_dictionary(fixes)
     p = remember(style, res.get("notes_add"), res.get("notes_remove"))
     return str(res.get("reply") or "Запомнил."), p
+
+
+# ---------------------------------------------------------------- шаблон по примеру
+TEMPLATES_FILE = BASE / "templates.json"
+
+TEMPLATE_PROMPT = """Ты — арт-директор коротких вертикальных видео. Автор прислал чужой ролик, который ему нравится,
+и хочет, чтобы его ролики монтировались в таком же стиле.
+Даны: кадры ролика (сетка: первая картинка — первые секунды, где хук; вторая — кадры по всему ролику),
+статистика монтажа и расшифровка речи.
+Опиши стиль и переведи его в наши настройки. Смотри внимательно на субтитры: где они, сколько слов в строке,
+заглавные или нет, цвет текста и цвет подсветки слова, жирность и форма шрифта (геометрический/округлый),
+есть ли текст-хук в начале и как он оформлен, крупные надписи, эмодзи, перебивки стоковым видео, приближения,
+полоска прогресса, темп.
+{style_help}
+Также дай notes — 2–5 правил для монтажёра по этому примеру: какой хук (формула), структура, длина, подача.
+Ответ — только JSON:
+{"name": "короткое имя стиля", "summary": "2–3 предложения, что за стиль", "style": {}, "notes": []}"""
+
+
+def load_templates():
+    try:
+        return json.loads(TEMPLATES_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_template(name, data):
+    t = load_templates()
+    t[name] = data
+    TEMPLATES_FILE.write_text(json.dumps(t, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def apply_template(name):
+    t = load_templates().get(name)
+    if not t:
+        return None
+    p = load_prefs()
+    p["style"] = dict(t.get("style") or {})
+    p["notes"] = [n for n in p["notes"] if not n.startswith("[шаблон]")] + \
+                 [f"[шаблон] {n}" for n in t.get("notes") or []]
+    p["template"] = name
+    save_prefs(p)
+    return t
+
+
+def contact_sheet(video, out, times):
+    """6 кадров в одну картинку 3x2 (для нейросети с картинками)."""
+    frames = []
+    for i, t in enumerate(times[:6]):
+        f = out.parent / f"{out.stem}_{i}.jpg"
+        run(["ffmpeg", "-y", "-ss", f"{t:.2f}", "-i", video, "-frames:v", "1",
+             "-vf", "scale=360:640:force_original_aspect_ratio=decrease,pad=360:640:(ow-iw)/2:(oh-ih)/2", f])
+        frames.append(f)
+    while len(frames) < 6:
+        frames.append(frames[-1])
+    args = ["ffmpeg", "-y"]
+    for f in frames:
+        args += ["-i", f]
+    args += ["-filter_complex", "".join(f"[{i}:v]" for i in range(6)) + "concat=n=6:v=1:a=0,tile=3x2",
+             "-frames:v", "1", "-q:v", "4", out]
+    run(args)
+    return out
+
+
+def analyze_reference(video, workdir, name="", cfg=None, progress=None):
+    """Разбирает чужой ролик и сохраняет его стиль как шаблон (и делает стилем по умолчанию)."""
+    import base64
+    cfg = cfg or Cfg()
+    say = progress or (lambda t: print(t, flush=True))
+    check_ffmpeg()
+    work = Path(workdir)
+    work.mkdir(parents=True, exist_ok=True)
+    video = Path(video)
+    info = probe(video)
+    dur = info["duration"]
+    say("Смотрю кадры примера...")
+    hook_t = [min(dur - 0.1, t) for t in (0.2, 0.8, 1.5, 2.3, 3.2, 4.5)]
+    all_t = [dur * (i + 0.5) / 6 for i in range(6)]
+    sheets = [contact_sheet(video, work / "sheet_hook.jpg", hook_t),
+              contact_sheet(video, work / "sheet_all.jpg", all_t)]
+    say("Считаю склейки и темп...")
+    p = subprocess.run(["ffmpeg", "-i", str(video), "-vf", "select='gt(scene,0.3)',showinfo", "-f", "null", "-"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    cuts = p.stderr.count("pts_time:")
+    say("Слушаю речь примера...")
+    audio = work / "ref_audio.mp3"
+    text = ""
+    try:
+        extract_audio(video, audio)
+        tr = transcribe(audio, cfg)
+        text = " ".join((sg.get("text") or "").strip() for sg in tr.get("segments") or [])
+    except Exception as ex:
+        text = f"(речь не распознана: {str(ex)[:80]})"
+    wps = len(text.split()) / max(dur, 1)
+    stats = (f"Длина: {dur:.0f} сек. Формат: {info['w']}x{info['h']}. Склеек: {cuts} "
+             f"(в среднем кадр {dur / max(cuts + 1, 1):.1f} сек). Темп речи: {wps:.1f} слов/сек.")
+    say("Разбираю стиль...")
+    content = [{"type": "text", "text": f"{stats}\nРасшифровка: {text[:3000]}"}]
+    for sh in sheets:
+        b64 = base64.b64encode(Path(sh).read_bytes()).decode()
+        content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+    system = TEMPLATE_PROMPT.replace("{style_help}", STYLE_HELP)
+    res, errors = None, []
+    for json_mode in (True, False):
+        body = {"model": cfg.vision_model, "temperature": 0.3,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]}
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
+        try:
+            r = groq_call("/chat/completions", cfg, lambda: {"json": body})
+            res = parse_json(r["choices"][0]["message"]["content"])
+            break
+        except Exception as ex:
+            errors.append(str(ex)[:200])
+    if res is None:
+        raise RuntimeError("Не получилось разобрать пример: " + " | ".join(errors))
+    style = res.get("style") if isinstance(res.get("style"), dict) else {}
+    style = {k: v for k, v in style.items() if k != "fix_words"}
+    name = (name or str(res.get("name") or "")).strip()[:40] or f"шаблон {len(load_templates()) + 1}"
+    data = {"summary": str(res.get("summary") or "")[:500], "style": style,
+            "notes": [str(n)[:200] for n in res.get("notes") or []][:6], "stats": stats}
+    save_template(name, data)
+    apply_template(name)
+    return name, data
 
 
 if __name__ == "__main__":
