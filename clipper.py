@@ -22,9 +22,10 @@ GROQ = "https://api.groq.com/openai/v1"
 BASE = Path(__file__).resolve().parent
 
 # Настройки нарезки пауз
-MAX_GAP = 0.45   # пауза длиннее этого (сек) вырезается
-PAD_IN = 0.08    # запас перед словом
-PAD_OUT = 0.15   # запас после слова
+MAX_GAP = 0.32   # пауза длиннее этого (сек) вырезается
+PAD_IN = 0.06    # запас перед словом
+PAD_OUT = 0.12   # запас после слова
+FILLER = re.compile(r"^(э+(-э+)*м*|м+(-м+)*|эм+|ам+|хм+|а+(-а+)+|аа+|ну-у+)$", re.I)  # «э-э», «м-м» вырезаем
 W, H = 1080, 1920
 
 
@@ -66,6 +67,8 @@ class Cfg:
         self.callouts = env("CALLOUTS", "1") == "1"
         self.cta_card = env("CTA_CARD", "1") == "1"
         self.cleanup = env("TRANSCRIPT_CLEANUP", "1") == "1"
+        self.kazakh_fix = env("KAZAKH_FIX", "1") == "1"
+        self.speed = max(1.0, min(1.3, float(env("SPEED", "1.1") or 1.1)))
         self.upper = None            # None = как в стиле
         self.words_per_caption = None
         self.hook_seconds = float(env("HOOK_SECONDS", "3") or 3)
@@ -152,16 +155,22 @@ def groq_call(path, cfg, make_kwargs):
     raise RuntimeError(f"Groq не отвечает (лимиты?): {last}")
 
 
-def transcribe(audio, cfg):
+MIXED_PROMPT = "Сәлеметсіз бе! Сегодня расскажу, как это работает. Жақсы, давайте начнём. "
+
+
+def transcribe(audio, cfg, language=None):
     data = [("model", cfg.whisper_model), ("response_format", "verbose_json"),
             ("temperature", "0"),
             ("timestamp_granularities[]", "word"),
             ("timestamp_granularities[]", "segment")]
-    if cfg.language:
-        data.append(("language", cfg.language))
-    vocab = [x for x in [cfg.whisper_prompt] + list(dict.fromkeys(load_dictionary().values())) if x]
-    if vocab:
-        data.append(("prompt", ", ".join(vocab)[:800]))
+    lang = language or cfg.language
+    if lang and lang != "mixed":
+        data.append(("language", lang))
+    vocab = [x for x in [cfg.whisper_prompt] + profile_vocab()
+             + list(dict.fromkeys(load_dictionary().values())) if x]
+    prompt = (MIXED_PROMPT if lang in ("ru", "mixed", "", None) else "") + ", ".join(vocab)
+    if prompt.strip():
+        data.append(("prompt", prompt[:800]))
     return groq_call("/audio/transcriptions", cfg, lambda: {
         "data": data, "files": {"file": (audio.name, open(audio, "rb"), "application/octet-stream")}})
 
@@ -208,6 +217,46 @@ def judge_segment(sg):
 DICT_FILE = BASE / "dictionary.txt"
 
 
+PROFILES_FILE = BASE / "profiles.txt"
+
+
+def load_profiles():
+    """profiles.txt: блоки [ниша] с строками «призыв:», «слова:», «хэштеги:»."""
+    if not PROFILES_FILE.exists() and (BASE / "profiles.example.txt").exists():
+        shutil.copy(BASE / "profiles.example.txt", PROFILES_FILE)
+    profs, cur = [], None
+    if PROFILES_FILE.exists():
+        for line in PROFILES_FILE.read_text(encoding="utf-8-sig").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                cur = {"name": line[1:-1].strip()}
+                profs.append(cur)
+            elif cur is not None and ":" in line:
+                k, v = line.split(":", 1)
+                cur[k.strip().lower()] = v.strip()
+    return profs
+
+
+def profiles_text():
+    profs = load_profiles()
+    if not profs:
+        return ""
+    lines = ["Профили ниш автора (определи нишу по содержанию видео и бери призыв и хэштеги из её профиля):"]
+    for p in profs:
+        lines.append(f"- {p['name']}: призыв «{p.get('призыв', '')}»; слова: {p.get('слова', '')}; "
+                     f"хэштеги: {p.get('хэштеги', '')}")
+    return "\n".join(lines) + "\n"
+
+
+def profile_vocab():
+    out = []
+    for p in load_profiles():
+        out += [x.strip() for x in p.get("слова", "").split(",") if x.strip()]
+    return out
+
+
 def load_dictionary():
     """dictionary.txt: строки «как распозналось = как правильно»."""
     d = {}
@@ -250,15 +299,57 @@ CLEANUP_PROMPT = """Ты — корректор автоматической р�
    Только когда уверен. По одному слову: {"id": 3, "from": "Астона", "to": "Астана"}. "from" — точно как в тексте.
 2. unclear — id фраз, которые бессмысленны или похожи на мусор распознавания (их не покажем в субтитрах).
 3. profanity — нецензурные слова (мат) на русском и казахском, точно как записаны в тексте.
-Ничего не переписывай ради стиля. Ответ — только JSON: {"fixes": [], "unclear": [], "profanity": []}"""
+4. kazakh — id фраз, которые произнесены в основном по-казахски, но записаны неправильно (русскими «похожими» словами
+   или бессмыслицей). Мы распознаем их заново на казахском.
+Речь бывает на русском и казахском вперемешку. Казахские слова пиши казахской кириллицей (ә, ғ, қ, ң, ө, ұ, ү, һ, і).
+Ничего не переписывай ради стиля. Ответ — только JSON: {"fixes": [], "unclear": [], "profanity": [], "kazakh": []}"""
 
 
 def make_cleanup(phrases, cfg, context):
     lines = "\n".join(f"[{p['id']}] {p['text']}" for p in phrases)
     res = llm_json([{"role": "system", "content": CLEANUP_PROMPT},
-                    {"role": "user", "content": f"Контекст автора: {context or 'нет'}\n\n{lines}"}], cfg)
+                    {"role": "user", "content": f"Контекст автора: {context or 'нет'}\n{profiles_text()}\n{lines}"}], cfg)
     return {"fixes": res.get("fixes") or [], "unclear": res.get("unclear") or [],
-            "profanity": [str(x).lower().replace("ё", "е") for x in res.get("profanity") or []]}
+            "profanity": [str(x).lower().replace("ё", "е") for x in res.get("profanity") or []],
+            "kazakh": res.get("kazakh") or []}
+
+
+def retranscribe_kazakh(transcript, phrases, ids, audio, work, cfg, say):
+    """Казахские фразы распознаём заново с language=kk и подменяем слова."""
+    by_id = {p["id"]: p for p in phrases}
+    targets = []
+    for x in ids:
+        try:
+            p = by_id.get(int(x))
+        except (TypeError, ValueError):
+            continue
+        if p:
+            targets.append(p)
+    if not targets:
+        return False
+    say(f"Распознаю казахскую речь заново ({len(targets[:15])} фраз)...")
+    words = list(transcript.get("words") or [])
+    changed = False
+    for i, p in enumerate(targets[:15]):
+        a, b = max(0.0, p["start"] - 0.15), p["end"] + 0.15
+        piece = work / f"kk_{i}.mp3"
+        run(["ffmpeg", "-y", "-ss", f"{a:.3f}", "-t", f"{b - a:.3f}", "-i", audio,
+             "-c:a", "libmp3lame", "-b:a", "64k", piece])
+        try:
+            res = transcribe(piece, cfg, language="kk")
+        except Exception:
+            continue
+        new = [{"word": w["word"], "start": float(w["start"]) + a, "end": float(w["end"]) + a, "fixed": True}
+               for w in res.get("words") or [] if (w.get("word") or "").strip()]
+        if not new:
+            continue
+        words = [w for w in words if not (p["start"] - 0.02 <= (float(w["start"]) + float(w["end"])) / 2 <= p["end"] + 0.02)]
+        words += new
+        changed = True
+    if changed:
+        words.sort(key=lambda w: float(w["start"]))
+        transcript["words"] = words
+    return changed
 
 
 def apply_cleanup(phrases, words, cleanup):
@@ -309,10 +400,11 @@ def build_phrases(tr):
             continue
         st, en = float(w["start"]), float(w["end"])
         seg = segment_at(segs, (st + en) / 2)
-        verdict = judge_segment(seg) if seg else "ok"
+        verdict = "ok" if w.get("fixed") or not seg else judge_segment(seg)
         if verdict == "drop":      # галлюцинация Whisper («Субтитры сделал…» и т.п.)
             continue
-        words.append({"w": t, "s": st, "e": en, "hide": verdict == "hide"})
+        words.append({"w": t, "s": st, "e": en, "hide": verdict == "hide",
+                      "filler": bool(FILLER.match(t.strip(" ,.;:!?—-«»\"'")))})
     if not words:  # запасной вариант: равномерно раскидываем слова сегмента
         for s in segs:
             toks = s["text"].split()
@@ -367,7 +459,8 @@ SYSTEM_PROMPT = """Ты — сильный монтажёр коротких в�
 2. hook_segments — 0–2 фразы, которые идут первыми (в сумме до 6 секунд).
 3. body_segments — id по возрастанию, без фраз из hook_segments. Выкидывай воду, повторы, оговорки, неудачные дубли.
 4. Ролик должен быть законченным и понятным по схеме: хук → проблема → решение → доказательство → призыв к действию. Если в видео есть призыв (написать, позвонить, подписаться) — он в конце.
-5. Длина обычно 25–60 секунд, вариант "short" — 15–25 секунд.
+5. Короче — лучше. Обычно 20–40 секунд, вариант "short" — 12–20 секунд, никогда не длиннее 50 секунд.
+   Выбирай длину по содержанию: если мысль укладывается в 20 секунд — не растягивай.
 6. hook_text — текст на экране первые секунды: до 7 слов, на языке видео, без эмодзи и хэштегов. Он должен цеплять и не повторять дословно первую фразу.
 7. post_caption — подпись к публикации: 1–3 коротких предложения и 3–5 хэштегов. Если автор дал CTA или кодовое слово — используй его.
 8. name — 2–4 слова, чем этот вариант отличается.
@@ -393,6 +486,7 @@ def parse_json(text):
 def make_plan(phrases, duration, cfg, context):
     lines = "\n".join(f"[{p['id']}] {p['start']:.1f}–{p['end']:.1f}с: {p['text']}" for p in phrases)
     user = (f"Контекст от автора (ниша, CTA, пожелания): {context or 'нет'}\n"
+            f"{profiles_text()}"
             f"Длительность исходника: {duration:.0f} сек\n"
             f"Нужно роликов: {cfg.variants}\n\nРасшифровка:\n{lines}")
     messages = [{"role": "system", "content": SYSTEM_PROMPT.format(n=cfg.variants)},
@@ -489,11 +583,12 @@ def build_pieces(sequence, phrases, duration, cfg):
     raw = []
     for pid in sequence:
         p = by_id[pid]
-        ws = p["words"]
+        ws = [w for w in p["words"] if not w.get("filler")] or p["words"]
         if cfg.remove_pauses and ws:
             groups = [[ws[0]]]
-            for w in ws[1:]:
-                if w["s"] - groups[-1][-1]["e"] > MAX_GAP:
+            for prev, w in zip(ws, ws[1:]):
+                skipped = any(x.get("filler") and prev["e"] <= x["s"] < w["s"] for x in p["words"])
+                if w["s"] - groups[-1][-1]["e"] > MAX_GAP or skipped:
                     groups.append([w])
                 else:
                     groups[-1].append(w)
@@ -513,7 +608,7 @@ def build_pieces(sequence, phrases, duration, cfg):
     return pieces
 
 
-def ass_time(t):
+def _ass_time(t):
     t = max(0.0, t)
     cs = int(round(t * 100))
     return f"{cs // 360000}:{cs // 6000 % 60:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
@@ -570,7 +665,12 @@ def _stem(w):
 
 def make_ass(pieces, words, hook_text, total, cfg, path, fixes=None, keywords=None,
              callouts=None, cta_text=""):
-    """Пишет файл субтитров. Возвращает отрезки [начало, конец] с матом — их запикиваем."""
+    """Пишет файл субтитров. Возвращает отрезки [начало, конец] с матом — их запикиваем.
+    Все времена — в ускоренном ролике (делим на cfg.speed)."""
+    sp = cfg.speed
+
+    def ass_time(t):
+        return _ass_time(t / sp)
     look = look_for(cfg)
     fixes = {str(k).lower().strip(): str(v) for k, v in (fixes or {}).items() if str(k).strip()}
     key_stems = {_stem(k) for kw in (keywords or []) for k in str(kw).split() if len(k) > 2}
@@ -636,7 +736,7 @@ def make_ass(pieces, words, hook_text, total, cfg, path, fixes=None, keywords=No
             events.append(f"Dialogue: 0,{ass_time(s)},{ass_time(e)},Sub,,0,0,0,,{intro}{' '.join(parts)}")
 
     if hook_text:
-        hook_end = min(cfg.hook_seconds, total)
+        hook_end = min(cfg.hook_seconds * sp, total)
         events.append(f"Dialogue: 1,{ass_time(0)},{ass_time(hook_end)},Hook,,0,0,0,,"
                       "{\\fad(120,200)\\fscx85\\fscy85\\t(0,140,\\fscx100\\fscy100)}"
                       + wrap(hook_text.upper() if look["upper"] else hook_text))
@@ -647,10 +747,10 @@ def make_ass(pieces, words, hook_text, total, cfg, path, fixes=None, keywords=No
             ws = [x for x in out_words if x["pid"] == c["phrase_id"]]
             if not ws:
                 continue
-            cs = max(ws[0]["s"], cfg.hook_seconds if hook_text else 0)
+            cs = max(ws[0]["s"], cfg.hook_seconds * sp if hook_text else 0)
             ce = min(ws[-1]["e"] + 0.3, cs + 2.5)
             if cfg.cta_card and cta_text and total > 6:
-                ce = min(ce, max(total - 3.0, total * 0.7) - 0.1)  # не налезаем на призыв
+                ce = min(ce, max(total - 3.0 * sp, total * 0.7) - 0.1)  # не налезаем на призыв
             if ce - cs < 0.6:
                 continue
             txt = wrap(c["text"].upper(), 12)
@@ -659,7 +759,7 @@ def make_ass(pieces, words, hook_text, total, cfg, path, fixes=None, keywords=No
                           "\\t(140,240,\\fscx100\\fscy100)}" + txt)
     # призыв в конце
     if cfg.cta_card and cta_text and total > 6:
-        cs = max(total - 3.0, total * 0.7)
+        cs = max(total - 3.0 * sp, total * 0.7)
         events.append(f"Dialogue: 3,{ass_time(cs)},{ass_time(total)},CTA,,0,0,0,,"
                       "{\\fad(150,0)\\fscx60\\fscy60\\t(0,160,\\fscx105\\fscy105)\\t(160,260,\\fscx100\\fscy100)}"
                       + wrap(cta_text.upper(), 18) + "\\N↓")
@@ -684,7 +784,7 @@ Style: CTA,Montserrat Black,76,&H00FFFFFF,&H00FFFFFF,&H0046B400,&H0046B400,0,0,0
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
-    return bleeps
+    return [[a / sp, b / sp] for a, b in bleeps]
 
 
 def reframe_filter(info, cfg, zoom=False):
@@ -729,14 +829,16 @@ def render_variant(src, info, pieces, ass_name, out_path, work, idx, progress, c
     fonts = work / "fonts"
     if not fonts.exists() and (BASE / "fonts").exists():
         shutil.copytree(BASE / "fonts", fonts)
-    total = sum(b - a for a, b in pieces)
+    sp = cfg.speed
+    total = sum(b - a for a, b in pieces) / sp
 
     inputs = ["-f", "concat", "-safe", "0", "-i", f"v{idx}_list.txt"]
-    fc = f"[0:v]subtitles={ass_name}:fontsdir=fonts"
+    speed_v = f"setpts=PTS/{sp:.3f},fps=30," if sp > 1.001 else ""
+    fc = f"[0:v]{speed_v}subtitles={ass_name}:fontsdir=fonts"
     if cfg.progress_bar:
         fc += (f"[s];color=c=0xFFD700:s={W}x14:r=30[bar];"
                f"[s][bar]overlay=x='-w+w*t/{total:.3f}':y=H-h:shortest=1")
-    fc += "[v];[0:a]aresample=48000"
+    fc += "[v];[0:a]" + (f"atempo={sp:.3f}," if sp > 1.001 else "") + "aresample=48000"
     beep = None
     if bleeps and cfg.censor in ("beep", "mute"):
         # глушим до loudnorm: после него время кадров звука сбивается
@@ -798,6 +900,8 @@ def apply_style(cfg, style):
             c.callouts = bool(st["callouts_on"])
         if "cta_card" in st:
             c.cta_card = bool(st["cta_card"])
+        if "speed" in st:
+            c.speed = max(1.0, min(1.3, float(st["speed"])))
         if str(st.get("censor", "")).lower() in ("beep", "mute", "off"):
             c.censor = str(st["censor"]).lower()
     except (TypeError, ValueError):
@@ -835,7 +939,7 @@ def render_one(work, st, phrases, words, v, cfg, say, parent=None):
                       v.get("callouts"), v.get("cta_text", ""))
     out = work / f"{num}_{safe_name(v['name'])}.mp4"
     render_variant(st["source"], info, pieces, ass_name, out, work, num, say, vcfg, bleeps)
-    rec = {**v, "num": num, "parent": parent, "path": str(out), "duration": round(total, 1)}
+    rec = {**v, "num": num, "parent": parent, "path": str(out), "duration": round(total / vcfg.speed, 1)}
     st["variants"].append(rec)
     save_state(work, st)
     with open(work / "captions.txt", "a", encoding="utf-8") as f:
@@ -867,6 +971,13 @@ def process(video, workdir, cfg=None, context="", progress=None, transcript=None
         try:
             raw_phrases, _ = build_phrases(transcript)
             cleanup = make_cleanup(raw_phrases, cfg, st["context"])
+            audio = work / "audio.mp3"
+            if cfg.kazakh_fix and cleanup.get("kazakh") and audio.exists() and \
+                    retranscribe_kazakh(transcript, raw_phrases, cleanup["kazakh"], audio, work, cfg, say):
+                (work / "transcript.json").write_text(json.dumps(transcript, ensure_ascii=False, indent=1),
+                                                      encoding="utf-8")
+                raw_phrases, _ = build_phrases(transcript)  # фразы поменялись — проверяем ещё раз
+                cleanup = make_cleanup(raw_phrases, cfg, st["context"])
             (work / "cleanup.json").write_text(json.dumps(cleanup, ensure_ascii=False, indent=1), encoding="utf-8")
         except Exception as ex:  # не критично — едем дальше без корректуры
             say(f"Корректура пропущена: {str(ex)[:120]}")
@@ -912,6 +1023,7 @@ EDIT_PROMPT = """Ты — монтажёр коротких вертикальн
   music (true/false — фоновая музыка из папки music),
   callouts_on (true/false — крупные надписи-инфографика), cta_card (true/false — призыв в конце),
   censor ("beep" — запикать мат, "mute" — заглушить, "off" — оставить),
+  speed (1.0–1.3 — ускорение ролика, 1.0 — без ускорения),
   fix_words — исправления слов в субтитрах: {"как распозналось": "как правильно"} (по одному слову).
 
 Меняй только то, о чём просят; всё остальное оставь как было.
